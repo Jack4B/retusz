@@ -28,8 +28,17 @@ def _read_json(path: Path):
         return None
 
 def _per_photo_only(p: Params) -> Params:
-    """Brush strokes, straighten, crop, star rating, and per-photo reference override always belong to one photo."""
-    p.strokes = []; p.angle = 0.0; p.crop = None; p.rating = 0; p.reference_path = None; p.ref_colorchecker = False
+    """Brush strokes, healing spots, AI mask edits, straighten, crop, flag, star rating, and per-photo
+    reference override always belong to one photo."""
+    p.strokes = []
+    p.heal_strokes = []
+    p.mask_strokes = []
+    p.angle = 0.0
+    p.crop = None
+    p.rating = 0
+    p.flag = 0
+    p.reference_path = None
+    p.ref_colorchecker = False
     return p
 
 class Series:
@@ -137,16 +146,19 @@ class Series:
 
     def sync_fields(self, photos, values: dict):
         """Copy some controls (e.g. white balance) to the series defaults and to every photo that has
-        its own settings; photos without a sidecar follow the series anyway. Per-photo rating, geometry,
-        and per-photo reference_path are preserved unless explicitly included in values."""
+        its own settings; photos without a sidecar follow the series anyway. Per-photo rating, flag, geometry,
+        local brush/heal/mask strokes, and per-photo reference_path are preserved unless explicitly included."""
+        _PER_PHOTO_KEYS = ("strokes", "heal_strokes", "mask_strokes", "angle", "crop", "rating", "flag", "reference_path", "ref_colorchecker")
         for k, v in values.items():
-            if k not in ("strokes", "angle", "crop", "rating", "reference_path", "ref_colorchecker"):
+            if k not in _PER_PHOTO_KEYS:
                 setattr(self.params, k, v)
         self.params = Params.from_dict(self.params.to_dict()); self.save()
         for ph in photos:
             if self.has_override(ph):
                 p = self.params_for(ph)
-                for k, v in values.items(): setattr(p, k, v)
+                for k, v in values.items():
+                    if k not in _PER_PHOTO_KEYS:
+                        setattr(p, k, v)
                 self.set_override(ph, Params.from_dict(p.to_dict()))
 
     @staticmethod

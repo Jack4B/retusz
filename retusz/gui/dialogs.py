@@ -4,13 +4,17 @@ from tkinter import filedialog
 import customtkinter as ctk
 from . import theme as T
 from .. import models, export as EX, colorman as CM
-from ..settings import DEVICES, DEFAULT_VIEWS, RAW_PROFILES
+from ..settings import DEVICES, DEFAULT_VIEWS, RAW_PROFILES, WINDOW_MODES
 from ..engine import device
 
 class _Dialog(ctk.CTkToplevel):
     def __init__(self, master, title, w=460, h=360):
         super().__init__(master, fg_color=T.BG); self.title(title)
-        self.geometry(f"{w}x{h}+{master.winfo_rootx()+120}+{master.winfo_rooty()+90}")
+        sh = max(680, master.winfo_screenheight() - 60)
+        h_eff = min(h, sh)
+        x = max(12, master.winfo_rootx() + 120)
+        y = max(12, min(master.winfo_rooty() + 60, max(12, sh - h_eff)))
+        self.geometry(f"{w}x{h_eff}+{x}+{y}")
         self.resizable(False, False); self.transient(master)
         self.after(50, self._grab)
 
@@ -64,9 +68,9 @@ class ModelDialog(_Dialog):
         self._cancel = True; self.on_done(False); self.destroy()
 
 class SettingsDialog(_Dialog):
-    """Ustawienia: Ogólne (podgląd, RAW, silnik, urządzenie, model) and Eksport (Format, JPG, profil, DPI, rozmiar, wyostrzanie, metadane)."""
+    """Ustawienia: Ogólne (okno, podgląd, RAW, silnik, urządzenie, model) and Eksport."""
     def __init__(self, master, settings, on_save):
-        super().__init__(master, "Ustawienia", 580, 830); self.s = settings; self.on_save = on_save
+        super().__init__(master, "Ustawienia", 590, 860); self.s = settings; self.on_save = on_save
         row_b = ctk.CTkFrame(self, fg_color=T.BG); row_b.pack(side="bottom", fill="x", padx=20, pady=(6, 14))
         T.button(row_b, "Zapisz", self.save, accent=True).pack(side="right")
         T.button(row_b, "Anuluj", self.destroy).pack(side="right", padx=8)
@@ -83,12 +87,12 @@ class SettingsDialog(_Dialog):
 
     @staticmethod
     def _menu(g, values, current, row, command=None):
-        m = ctk.CTkOptionMenu(g, values=values, fg_color=T.BTN, button_color=T.BTN_HOVER, text_color=T.TEXT, width=280, command=command)
-        m.set(current); m.grid(row=row, column=1, columnspan=2, sticky="w", pady=5); return m
+        m = ctk.CTkOptionMenu(g, values=values, fg_color=T.BTN, button_color=T.BTN_HOVER, text_color=T.TEXT, width=290, command=command)
+        m.set(current); m.grid(row=row, column=1, columnspan=2, sticky="w", pady=4); return m
 
     @staticmethod
     def _lbl(g, text, row):
-        T.label(g, text, 13).grid(row=row, column=0, sticky="w", pady=5, padx=(0, 14))
+        T.label(g, text, 13).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 14))
 
     def _slider(self, g, row, text, lo, hi, val, fmt=str):
         self._lbl(g, text, row)
@@ -103,6 +107,8 @@ class SettingsDialog(_Dialog):
         self.out = ctk.CTkEntry(g, fg_color=T.CARD, border_color=T.BORDER, text_color=T.TEXT)
         self.out.insert(0, s.output_subfolder); self.out.grid(row=r, column=1, columnspan=2, sticky="ew"); r += 1
         T.label(g, "podfolder obok zdjęć; oryginały nie są nadpisywane", 11, T.MUTED).grid(row=r, column=1, columnspan=2, sticky="w"); r += 1
+        self._lbl(g, "Okno przy starcie", r)
+        self.win_mode = self._menu(g, list(WINDOW_MODES.values()), WINDOW_MODES.get(s.window_mode, WINDOW_MODES["maximized"]), r); r += 1
         self._lbl(g, "Podgląd", r); self.prev = self._menu(g, ["1200 px", "1600 px", "2400 px"], f"{s.preview_side} px", r); r += 1
         self._lbl(g, "Wywołanie RAW", r)
         self.raw_prof = self._menu(g, list(RAW_PROFILES.values()), RAW_PROFILES.get(s.raw_profile, RAW_PROFILES["camera"]), r); r += 1
@@ -110,7 +116,7 @@ class SettingsDialog(_Dialog):
         self._lbl(g, "Obliczenia AI", r); self.dev = self._menu(g, list(DEVICES.values()), DEVICES.get(s.device, DEVICES["auto"]), r); r += 1
         self.dev_lbl = T.label(g, device.summary(), 11, T.MUTED, justify="left"); self.dev_lbl.grid(row=r, column=1, columnspan=2, sticky="w"); r += 1
         self._lbl(g, "Karta graficzna", r)
-        ob = ctk.CTkFrame(g, fg_color=T.BG); ob.grid(row=r, column=1, columnspan=2, sticky="w", pady=5); r += 1
+        ob = ctk.CTkFrame(g, fg_color=T.BG); ob.grid(row=r, column=1, columnspan=2, sticky="w", pady=4); r += 1
         self.ocl_btn = T.button(ob, "Testuj OpenCL", self.test_opencl, width=130); self.ocl_btn.pack(side="left")
         self.ocl_lbl = T.label(g, device.ocl_status_line(), 11, T.MUTED, justify="left", wraplength=360)
         self.ocl_lbl.grid(row=r, column=1, columnspan=2, sticky="w"); r += 1
@@ -205,6 +211,7 @@ class SettingsDialog(_Dialog):
     def save(self):
         s = self.s; inv = lambda d, v: {b: a for a, b in d.items()}[v]
         s.output_subfolder = self.out.get().strip() or "Retusz"
+        s.window_mode = inv(WINDOW_MODES, self.win_mode.get())
         s.preview_side = int(self.prev.get().split()[0])
         s.raw_profile = inv(RAW_PROFILES, self.raw_prof.get())
         s.method = inv(models.METHODS, self.meth.get()); s.show_mask = bool(self.mask.get())
@@ -414,6 +421,7 @@ class ShortcutsDialog(_Dialog):
         scroll = ctk.CTkScrollableFrame(self, fg_color=T.CARD, corner_radius=8)
         scroll.pack(fill="both", expand=True, padx=20, pady=4)
         items = (
+            ("F11", "Pełny ekran (przełącz tryb bez ramek · Esc — powrót)"),
             ("G  /  D  /  Y", "Moduł Biblioteka (G) · Edycja (D) · Widok Obok siebie Przed|Po (Y)"),
             ("\\  (backslash)", "Szybkie przełączenie Przed / Po na głównym podglądzie"),
             ("F6", "Pokaż / Ukryj dolną karuzelę zdjęć serii"),

@@ -1,4 +1,4 @@
-"""Retusz — studyjny edytor portretowy z silnikiem RAW ProPhoto/ISP, rozwijanymi modułami i historią zmian (v0.9.2)."""
+"""Retusz — studyjny edytor portretowy z silnikiem RAW ProPhoto/ISP, trybem pełnoekranowym i menedżerem sesji (v0.9.3)."""
 from __future__ import annotations
 import queue, threading, traceback, sys
 from pathlib import Path
@@ -18,7 +18,7 @@ from .dialogs import (
 )
 from .. import imageio, rawio, models, batch, export, colorman as CM, presets as PR, __version__
 from ..reference import Reference
-from ..settings import Settings, DEFAULT_VIEWS, RAW_PROFILES
+from ..settings import Settings, DEFAULT_VIEWS, RAW_PROFILES, WINDOW_MODES
 from ..sidecar import Series
 from ..engine.pipeline import Engine, Params
 from ..engine import render as R, color as C, device as DEV, modflows as MF, relight as RL
@@ -265,10 +265,12 @@ class RetuszApp(ctk.CTk):
 
     def __init__(self, path=None, reference=None):
         T.setup(); super().__init__(fg_color=T.BG)
-        sw = max(1120, min(1440, self.winfo_screenwidth() - 16))
-        sh = max(720, min(900, self.winfo_screenheight() - 40))
-        self.title(f"Retusz {__version__} PRO"); self.geometry(f"{sw}x{sh}"); self.minsize(1120, 720)
         self.settings = Settings.load()
+        self.title(f"Retusz {__version__} PRO")
+        self.minsize(1120, 720)
+        self.is_fullscreen = False
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         DEV.MODE = self.settings.device
         DEV.ocl_configure(self.settings.device)
         if sys.platform == "win32":
@@ -303,6 +305,7 @@ class RetuszApp(ctk.CTk):
         self._geo_after = None
         threading.Thread(target=self._worker, daemon=True).start()
         self._build(); self._poll()
+        self.apply_window_mode(self.settings.window_mode, initial=True)
 
         # Skróty klawiszowe i ergonomia studyjna
         self.bind("<Left>", lambda e: self.step(-1)); self.bind("<Right>", lambda e: self.step(1))
@@ -320,6 +323,7 @@ class RetuszApp(ctk.CTk):
         self.bind("<Control-Shift-r>", lambda e: self._key(self.reset_to_clean_original))
         self.bind("<backslash>", lambda e: self._key(self.toggle_before))
         self.bind("<F6>", lambda e: self._key(self.toggle_filmstrip))
+        self.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.bind("<Tab>", self._on_tab_key)
         self.bind("<F1>", lambda e: self._key(self.open_shortcuts))
         self.bind("<question>", lambda e: self._key(self.open_shortcuts))
@@ -353,10 +357,87 @@ class RetuszApp(ctk.CTk):
         if path: self.after(100, lambda: self.open_path(Path(path), Path(reference) if reference else None))
         self.after(700, self._first_run)
 
+    # ================= okno i pełny ekran (F11) =================
+    def apply_window_mode(self, mode: str, initial: bool = False):
+        """Apply window sizing mode ('maximized' | 'fullscreen' | 'windowed') safely across Windows & Linux."""
+        m = mode if mode in WINDOW_MODES else "maximized"
+        sw = max(1120, self.winfo_screenwidth())
+        sh = max(720, self.winfo_screenheight())
+        if m == "fullscreen":
+            self.is_fullscreen = True
+            try:
+                self.attributes("-fullscreen", True)
+            except Exception:
+                self.geometry(f"{sw}x{sh}+0+0")
+        else:
+            self.is_fullscreen = False
+            try:
+                self.attributes("-fullscreen", False)
+            except Exception:
+                pass
+            if m == "maximized":
+                if sys.platform == "win32":
+                    try:
+                        self.state("zoomed")
+                    except Exception:
+                        self.geometry(f"{sw}x{max(720, sh - 40)}+0+0")
+                else:
+                    # Use full screen working area so explicit app.geometry() overrides (e.g. headless GUI checks) still work
+                    self.geometry(f"{sw}x{max(720, sh - 36)}+0+0")
+                    if not initial:
+                        try:
+                            self.attributes("-zoomed", True)
+                        except Exception:
+                            pass
+            else:
+                if sys.platform == "win32":
+                    try:
+                        self.state("normal")
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self.attributes("-zoomed", False)
+                    except Exception:
+                        pass
+                w_def = max(1120, min(1440, sw - 24))
+                h_def = max(720, min(900, sh - 48))
+                self.geometry(f"{w_def}x{h_def}")
+        self._style_fullscreen_btn()
+
+    def toggle_fullscreen(self, on: bool | None = None):
+        """F11 / ⛶: przełącza tryb pełnoekranowy bez ramek."""
+        target = (not self.is_fullscreen) if on is None else bool(on)
+        if target:
+            self.apply_window_mode("fullscreen")
+            self._set_status("Tryb pełnoekranowy (F11) — naciśnij F11 lub Esc, aby wrócić.")
+        else:
+            fallback = "windowed" if self.settings.window_mode == "windowed" else "maximized"
+            self.apply_window_mode(fallback)
+            self._set_status("Wyłączono tryb pełnoekranowy.")
+
+    def _style_fullscreen_btn(self):
+        if hasattr(self, "fs_btn"):
+            on = self.is_fullscreen
+            self.fs_btn.configure(
+                border_color=T.ACCENT if on else (T.DIM_BORDER if self.dim_panels else T.BORDER),
+                text_color=T.ACCENT if on else (T.DIM_TEXT if self.dim_panels else T.TEXT),
+            )
+
+    def _on_close(self):
+        self._closing = True
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
     # ================= layout =================
     def _build(self):
-        # 1. Górny pasek studyjny: [Plik ▾] [Edycja ▾] [Zdjęcie ▾] [Widok ▾] [Presety ▾] | [Moduły] | [◐ Skupienie] [Czyste 0%] [Zapisz] [Eksportuj…]
-        top = ctk.CTkFrame(self, fg_color=T.BG, height=38)
+        # 1. Przeprojektowany, czytelny 3-strefowy górny pasek studyjny:
+        #    LEWO: [Plik ▾] [Edycja ▾] [Zdjęcie ▾] [Widok ▾] | [Presety ▾] [+]
+        #    ŚRODEK: [Biblioteka (G) | Edycja (D) | Porównaj | Grading z AI]
+        #    PRAWO: [◐ Skupienie] [⛶] [⚙] [?] | [Zapisz] [Eksportuj…] (jedyny główny CTA!)
+        top = ctk.CTkFrame(self, fg_color=T.BG, height=40)
         top.pack(fill="x", padx=12, pady=(6, 4))
         top.pack_propagate(False)
         self.top_bar = top
@@ -365,72 +446,77 @@ class RetuszApp(ctk.CTk):
         left_bar.pack(side="left", fill="y")
         self.left_bar = left_bar
 
-        self.open_btn = T.button(left_bar, "Plik ▾", self._show_open_menu, accent=True, width=54)
-        self.open_btn.configure(height=28, font=T.font(11, "bold"))
-        self.open_btn.pack(side="left", pady=4)
+        self.open_btn = T.button(left_bar, "Plik ▾", self._show_open_menu, width=58)
+        self.open_btn.configure(height=28, font=T.font(11, "bold"), border_color="#4A4A54")
+        self.open_btn.pack(side="left", pady=5)
 
-        self.edit_menu_btn = T.button(left_bar, "Edycja ▾", self._show_edit_menu, width=62)
+        self.edit_menu_btn = T.button(left_bar, "Edycja ▾", self._show_edit_menu, width=64)
         self.edit_menu_btn.configure(height=28, font=T.font(11))
-        self.edit_menu_btn.pack(side="left", padx=(3, 0), pady=4)
+        self.edit_menu_btn.pack(side="left", padx=(3, 0), pady=5)
 
-        self.photo_menu_btn = T.button(left_bar, "Zdjęcie ▾", self._show_photo_menu, width=66)
+        self.photo_menu_btn = T.button(left_bar, "Zdjęcie ▾", self._show_photo_menu, width=68)
         self.photo_menu_btn.configure(height=28, font=T.font(11))
-        self.photo_menu_btn.pack(side="left", padx=(3, 0), pady=4)
+        self.photo_menu_btn.pack(side="left", padx=(3, 0), pady=5)
 
-        self.view_menu_btn = T.button(left_bar, "Widok ▾", self._show_view_menu, width=58)
+        self.view_menu_btn = T.button(left_bar, "Widok ▾", self._show_view_menu, width=60)
         self.view_menu_btn.configure(height=28, font=T.font(11))
-        self.view_menu_btn.pack(side="left", padx=(3, 0), pady=4)
+        self.view_menu_btn.pack(side="left", padx=(3, 0), pady=5)
+
+        ctk.CTkFrame(left_bar, fg_color=T.BORDER, width=1, height=18).pack(side="left", padx=7, pady=10)
 
         self.preset_menu = ctk.CTkOptionMenu(
             left_bar, values=[p.name for p in self.presets], command=self.apply_preset_by_name,
-            width=122, height=28, fg_color=T.BTN, button_color=T.BTN, button_hover_color=T.BTN_HOVER,
+            width=126, height=28, fg_color=T.BTN, button_color=T.BTN, button_hover_color=T.BTN_HOVER,
             text_color=T.TEXT, font=T.font(11), dropdown_font=T.font(11), corner_radius=7
         )
         self.preset_menu.set("Presety ▾")
-        self.preset_menu.pack(side="left", padx=(5, 2), pady=4)
+        self.preset_menu.pack(side="left", padx=(0, 3), pady=5)
 
-        pb_save = T.button(left_bar, "+", self.save_custom_preset_dialog, width=24)
-        pb_save.configure(height=28, font=T.font(12, "bold")); pb_save.pack(side="left", padx=(0, 2), pady=4)
-        pb_set = T.button(left_bar, "⚙", self.open_settings, width=26)
-        pb_set.configure(height=28, font=T.font(12)); pb_set.pack(side="left", padx=(0, 2), pady=4)
-        pb_help = T.button(left_bar, "?", self.open_shortcuts, width=24)
-        pb_help.configure(height=28, font=T.font(11, "bold")); pb_help.pack(side="left", pady=4)
+        pb_save = T.button(left_bar, "+", self.save_custom_preset_dialog, width=26)
+        pb_save.configure(height=28, font=T.font(12, "bold")); pb_save.pack(side="left", pady=5)
 
         right_bar = ctk.CTkFrame(top, fg_color=T.BG)
         right_bar.pack(side="right", fill="y")
         self.right_bar = right_bar
-        b_exp = T.button(right_bar, "Eksportuj…", self.open_export_as, accent=True, width=88)
-        b_exp.configure(height=28, font=T.font(12, "bold")); b_exp.pack(side="right", pady=4)
-        b_sav = T.button(right_bar, "Zapisz", self.save_current, accent=True, width=60)
-        b_sav.configure(height=28, font=T.font(12, "bold")); b_sav.pack(side="right", padx=(0, 4), pady=4)
-        self.top_clean_btn = T.button(right_bar, "Czyste 0%", self.reset_to_clean_original, width=68)
-        self.top_clean_btn.configure(height=28, font=T.font(10, "bold")); self.top_clean_btn.pack(side="right", padx=(0, 4), pady=4)
-        self.dim_btn = T.button(right_bar, "◐ Skupienie", self.toggle_dim_panels, width=78)
-        self.dim_btn.configure(height=28, font=T.font(10)); self.dim_btn.pack(side="right", padx=(0, 4), pady=4)
+        b_exp = T.button(right_bar, "Eksportuj…", self.open_export_as, accent=True, width=92)
+        b_exp.configure(height=28, font=T.font(12, "bold")); b_exp.pack(side="right", pady=5)
+        b_sav = T.button(right_bar, "Zapisz", self.save_current, width=62)
+        b_sav.configure(height=28, font=T.font(11, "bold"), border_color="#5A4A30"); b_sav.pack(side="right", padx=(0, 5), pady=5)
+
+        ctk.CTkFrame(right_bar, fg_color=T.BORDER, width=1, height=18).pack(side="right", padx=6, pady=10)
+
+        pb_help = T.button(right_bar, "?", self.open_shortcuts, width=26)
+        pb_help.configure(height=28, font=T.font(11, "bold")); pb_help.pack(side="right", pady=5)
+        pb_set = T.button(right_bar, "⚙", self.open_settings, width=28)
+        pb_set.configure(height=28, font=T.font(12)); pb_set.pack(side="right", padx=(0, 3), pady=5)
+        self.fs_btn = T.button(right_bar, "⛶", self.toggle_fullscreen, width=28)
+        self.fs_btn.configure(height=28, font=T.font(12)); self.fs_btn.pack(side="right", padx=(0, 3), pady=5)
+        self.dim_btn = T.button(right_bar, "◐ Skupienie", self.toggle_dim_panels, width=82)
+        self.dim_btn.configure(height=28, font=T.font(10)); self.dim_btn.pack(side="right", padx=(0, 3), pady=5)
 
         center_wrap = ctk.CTkFrame(top, fg_color=T.BG)
         center_wrap.pack(side="left", fill="both", expand=True)
         self.center_wrap = center_wrap
         mod_bar = ctk.CTkFrame(center_wrap, fg_color=T.PANEL, corner_radius=8, border_width=1, border_color=T.BORDER)
-        mod_bar.pack(expand=True, pady=4)
+        mod_bar.pack(expand=True, pady=5)
         self.mod_bar = mod_bar
         self.mod_lib_btn = ctk.CTkButton(
-            mod_bar, text="Biblioteka (G)", command=self.show_library, width=96, height=26, corner_radius=6,
+            mod_bar, text="Biblioteka (G)", command=self.show_library, width=100, height=26, corner_radius=6,
             fg_color="transparent", hover_color=T.BTN_HOVER, text_color=T.MUTED, font=T.font(11)
         )
         self.mod_lib_btn.pack(side="left", padx=(3, 1), pady=2)
         self.mod_dev_btn = ctk.CTkButton(
-            mod_bar, text="Edycja (D)", command=self.hide_library, width=80, height=26, corner_radius=6,
-            fg_color="#383842", hover_color="#444450", text_color=T.TEXT, font=T.font(11, "bold")
+            mod_bar, text="Edycja (D)", command=self.hide_library, width=84, height=26, corner_radius=6,
+            fg_color="#4A3820", hover_color="#594326", text_color=T.ACCENT, font=T.font(11, "bold")
         )
         self.mod_dev_btn.pack(side="left", padx=1, pady=2)
         self.mod_cmp_btn = ctk.CTkButton(
-            mod_bar, text="Porównaj", command=self.show_compare, width=68, height=26, corner_radius=6,
+            mod_bar, text="Porównaj", command=self.show_compare, width=72, height=26, corner_radius=6,
             fg_color="transparent", hover_color=T.BTN_HOVER, text_color=T.MUTED, font=T.font(11)
         )
         self.mod_cmp_btn.pack(side="left", padx=1, pady=2)
         self.mod_ai_btn = ctk.CTkButton(
-            mod_bar, text="Grading z AI", command=self.open_transfer, width=86, height=26, corner_radius=6,
+            mod_bar, text="Grading z AI", command=self.open_transfer, width=88, height=26, corner_radius=6,
             fg_color="transparent", hover_color=T.BTN_HOVER, text_color=T.MUTED, font=T.font(11)
         )
         self.mod_ai_btn.pack(side="left", padx=(1, 3), pady=2)
@@ -458,24 +544,31 @@ class RetuszApp(ctk.CTk):
         self.view_res = ImageView(self.imgs, "Otwórz zdjęcie lub folder, aby rozpocząć obróbkę.")
         self.view_ref = ImageView(self.imgs, "Opcjonalny wzorzec (AI Color Match)\nWybierz wzorzec w sekcji „Wzorzec” po prawej")
 
+        # Karta szybkiego startu na pustym płótnie (znika natychmiast po otwarciu dowolnego zdjęcia/folderu)
+        self.welcome_card = ctk.CTkFrame(self.imgs, fg_color=T.CARD, corner_radius=12, border_width=1, border_color=T.BORDER)
+        self._build_welcome_card()
+
         # Dolny pasek narzędzi podglądu
         loupe_bar = ctk.CTkFrame(self.body_panel, fg_color=T.PANEL, height=34, corner_radius=7)
         loupe_bar.pack(fill="x", pady=(4, 0))
         loupe_bar.pack_propagate(False)
         self.loupe_bar = loupe_bar
 
-        self.film_btn = T.button(loupe_bar, "▣ Karuzela", self.toggle_filmstrip, width=68)
+        self.film_btn = T.button(loupe_bar, "▣ Karuzela", self.toggle_filmstrip, width=70)
         self.film_btn.configure(height=24, font=T.font(10)); self.film_btn.pack(side="left", padx=(5, 2), pady=5)
         b_prev = T.button(loupe_bar, "◀", lambda: self.step(-1), width=24)
         b_prev.configure(height=24, font=T.font(10)); b_prev.pack(side="left", padx=1, pady=5)
         b_next = T.button(loupe_bar, "▶", lambda: self.step(1), width=24)
-        b_next.configure(height=24, font=T.font(10)); b_next.pack(side="left", padx=(1, 4), pady=5)
+        b_next.configure(height=24, font=T.font(10)); b_next.pack(side="left", padx=(1, 5), pady=5)
 
         self.canvas_mode = T.segmented(loupe_bar, CANVAS_MODES, command=lambda m: self._set_canvas_mode(m, user_action=True))
         self.canvas_mode.configure(font=T.font(11), height=25)
         init_view = self.resolve_canvas_view(self.settings.default_view, self.ref_enabled, False, "Wynik")
         self.canvas_mode.set(init_view)
         self.canvas_mode.pack(side="left", padx=(0, 6), pady=4)
+
+        self.photo_badge_lbl = T.label(loupe_bar, "", 10, T.MUTED, anchor="w")
+        self.photo_badge_lbl.pack(side="left", padx=(4, 4))
 
         zb = ctk.CTkFrame(loupe_bar, fg_color=T.PANEL); zb.pack(side="right", padx=(0, 6))
         self.loupe_right = zb
@@ -521,6 +614,7 @@ class RetuszApp(ctk.CTk):
         self.strip.pack(side="left", fill="both", expand=True, padx=(0, 6), pady=2)
 
         self._apply_canvas_layout()
+        self._sync_welcome_card()
 
         self.view_res.bind("<ButtonPress-1>", self._brush_press); self.view_res.bind("<B1-Motion>", self._brush_move)
         self.view_res.bind("<ButtonRelease-1>", self._brush_release); self.view_res.bind("<Motion>", self._brush_cursor)
@@ -1117,6 +1211,17 @@ class RetuszApp(ctk.CTk):
         m.add_separator()
 
         m.add_command(
+            label=("✓ " if self.is_fullscreen else "   ") + "Pełny ekran (bez ramek)  (F11)",
+            command=self.toggle_fullscreen
+        )
+        sub_win = self._make_menu()
+        for wm_k, wm_lbl in WINDOW_MODES.items():
+            wmark = "✓ " if self.settings.window_mode == wm_k else "   "
+            sub_win.add_command(label=f"{wmark}{wm_lbl}", command=lambda k=wm_k: self._set_window_mode_quick(k))
+        m.add_cascade(label="Okno przy starcie", menu=sub_win)
+        m.add_separator()
+
+        m.add_command(
             label=("✓ " if self.dim_panels else "   ") + "Przyciemnij panele edycji — Skupienie  (L)",
             command=self.toggle_dim_panels
         )
@@ -1140,6 +1245,14 @@ class RetuszApp(ctk.CTk):
             command=lambda: self.toggle_mask()
         )
         self._popup_under(m, self.view_menu_btn)
+
+    def _set_window_mode_quick(self, wm_key: str):
+        if wm_key not in WINDOW_MODES:
+            return
+        self.settings.window_mode = wm_key
+        self.settings.save()
+        self.apply_window_mode(wm_key)
+        self._set_status(f"Tryb okna: {WINDOW_MODES[wm_key]}")
 
     def _set_default_view_quick(self, dv_key: str):
         if dv_key not in DEFAULT_VIEWS:
@@ -1272,6 +1385,63 @@ class RetuszApp(ctk.CTk):
             text_color=T.ACCENT if d else T.TEXT,
             text="☀ Normalny" if d else "◐ Skupienie",
         )
+        self._style_fullscreen_btn()
+        self._refresh_section_headers()
+
+    def _build_welcome_card(self):
+        """Karta szybkiego startu wyświetlana na pustym płótnie przed wczytaniem pierwszego zdjęcia."""
+        wc = self.welcome_card
+        for child in wc.winfo_children():
+            child.destroy()
+        T.label(wc, f"Retusz {__version__} PRO", 20, T.ACCENT, weight="bold").pack(pady=(22, 4), padx=28)
+        T.label(
+            wc,
+            "Studyjna obróbka portretów i wywoływanie RAW (ProPhoto · ISP / Filmic DRT)",
+            12, T.MUTED
+        ).pack(padx=28, pady=(0, 16))
+        brow = ctk.CTkFrame(wc, fg_color=T.CARD)
+        brow.pack(padx=24, pady=(0, 12))
+        T.button(brow, "Otwórz folder ze zdjęciami…", self.open_folder, accent=True, width=204).pack(side="left", padx=5)
+        T.button(brow, "Wybierz pliki / RAW…", self.open_photo, width=164).pack(side="left", padx=5)
+        T.button(brow, "Biblioteka (G)", self.show_library, width=116).pack(side="left", padx=5)
+
+        recents = LibraryView.list_recent_folders(self.settings.recent_folders, self.settings.output_subfolder)[:4]
+        if recents:
+            T.label(wc, "Ostatnie katalogi:", 11, T.MUTED, weight="bold").pack(anchor="w", padx=28, pady=(6, 4))
+            rbox = ctk.CTkFrame(wc, fg_color=T.PANEL, corner_radius=8)
+            rbox.pack(fill="x", padx=24, pady=(0, 14))
+            for fp, cnt in recents:
+                btn = ctk.CTkButton(
+                    rbox, text=f"▸  {fp.name}  ({cnt} zdjęć)   —   {str(fp.parent)[-34:]}",
+                    anchor="w", height=28, corner_radius=6, fg_color="transparent",
+                    hover_color=T.BTN_HOVER, text_color=T.TEXT, font=T.font(11),
+                    command=lambda p=fp: self.open_path(p)
+                )
+                btn.pack(fill="x", padx=6, pady=2)
+        T.label(
+            wc, "Skróty: G Biblioteka · F11 Pełny ekran · L Skupienie · F6 Karuzela · ? Pomoc",
+            10, T.MUTED
+        ).pack(pady=(4, 18), padx=24)
+
+    def _sync_welcome_card(self):
+        if not hasattr(self, "welcome_card"):
+            return
+        if self.photos:
+            self.welcome_card.place_forget()
+        else:
+            self._build_welcome_card()
+            self.welcome_card.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _update_photo_badge(self):
+        if not hasattr(self, "photo_badge_lbl"):
+            return
+        if 0 <= self.idx < len(self.photos):
+            ph = self.photos[self.idx]
+            nm = ph.name if len(ph.name) <= 22 else ph.name[:19] + "…"
+            tag = " · RAW" if rawio.is_raw(ph) else ""
+            self.photo_badge_lbl.configure(text=f"{self.idx + 1}/{len(self.photos)} · {nm}{tag}", text_color=T.TEXT)
+        else:
+            self.photo_badge_lbl.configure(text="", text_color=T.MUTED)
 
     def toggle_side_by_side(self):
         cur = self.canvas_mode.get()
@@ -1280,6 +1450,38 @@ class RetuszApp(ctk.CTk):
         self._set_canvas_mode(nxt, user_action=True)
 
     # ================= rozwijane moduły pionowe (Accordion) =================
+    @classmethod
+    def _section_active_count(cls, canon: str, params: Params) -> int:
+        """Count how many non-default adjustments are active inside accordion section `canon`."""
+        cnt = 0
+        for row in SLIDER_GROUPS.get(canon, []):
+            k = row[0]
+            if abs(float(getattr(params, k, 0.0)) - float(getattr(_DEFAULTS, k, 0.0))) > 1e-3:
+                cnt += 1
+        if canon == "Kolor HSL":
+            for fld in ("hsl_hue", "hsl_sat", "hsl_lum"):
+                for v in getattr(params, fld, []) or []:
+                    if abs(float(v)) > 1e-3:
+                        cnt += 1
+        return cnt
+
+    def _refresh_section_headers(self):
+        if not hasattr(self, "sec_toggle_btns"):
+            return
+        base_txt = T.DIM_TEXT if self.dim_panels else T.TEXT
+        for canon in SLIDER_TABS:
+            tbtn = self.sec_toggle_btns.get(canon)
+            if tbtn is None:
+                continue
+            opened = self.section_open.get(canon, True)
+            arrow = "▾" if opened else "▸"
+            n_act = self._section_active_count(canon, self.params)
+            suffix = f"   • {n_act}" if n_act > 0 else ""
+            tbtn.configure(
+                text=f"{arrow}  {canon}{suffix}",
+                text_color=("#C9A874" if self.dim_panels else T.ACCENT) if (n_act > 0 and not opened) else base_txt,
+            )
+
     def toggle_section(self, name: str, open_state: bool | None = None, persist: bool = True):
         canon = _TAB_ALIASES.get(name, name)
         if canon not in SLIDER_TABS:
@@ -1288,14 +1490,12 @@ class RetuszApp(ctk.CTk):
         nxt = (not cur) if open_state is None else bool(open_state)
         self.section_open[canon] = nxt
         body = self.slider_frames[canon]
-        tbtn = self.sec_toggle_btns[canon]
         if nxt:
             body.pack(fill="x", padx=2, pady=(2, 4))
-            tbtn.configure(text=f"▾  {canon}")
             self.slider_tabs.set(canon)
         else:
             body.pack_forget()
-            tbtn.configure(text=f"▸  {canon}")
+        self._refresh_section_headers()
         if persist:
             self.settings.open_panels = [t for t in SLIDER_TABS if self.section_open.get(t, False)] or [SLIDER_TABS[0]]
             self.settings.save()
@@ -1497,6 +1697,7 @@ class RetuszApp(ctk.CTk):
         self.hsl8_sliders[idx][1].configure(text=f"{iv:+d}" if iv else "0", text_color=T.TEXT if iv else T.MUTED)
         cname = _HSL8_UI[idx][0]
         self._pending_desc = f"HSL {self.hsl_mode_seg.get()} ({cname}) {iv:+d}"
+        self._refresh_section_headers()
         self._changed()
 
     def _wheel_hsl8(self, idx: int, direction: int, state: int):
@@ -1516,6 +1717,7 @@ class RetuszApp(ctk.CTk):
         arr[idx] = 0.0
         setattr(self.params, field, arr)
         self._sync_hsl8_ui()
+        self._refresh_section_headers()
         self._changed(discrete=True)
 
     def reset_hsl8(self):
@@ -1525,6 +1727,7 @@ class RetuszApp(ctk.CTk):
         self.params.hsl_sat = [0.0] * 8
         self.params.hsl_lum = [0.0] * 8
         self._sync_hsl8_ui()
+        self._refresh_section_headers()
         self._changed(discrete=True)
         self._set_status("Wyzerowano 8-kanałowy mikser OKLCh HSL.")
 
@@ -1544,12 +1747,17 @@ class RetuszApp(ctk.CTk):
         self._jobs.put((fn, done, kind, g))
 
     def _poll(self):
+        if self._closing:
+            return
         try:
             while True:
                 done, res = self._ui.get_nowait()
-                if done: done(res)
-        except queue.Empty: pass
-        self.after(30, self._poll)
+                if done and not self._closing:
+                    done(res)
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.after(30, self._poll)
 
     def _error(self, info):
         e, tb = info; print(tb, file=sys.stderr); self._set_status(f"Błąd: {e}")
@@ -1574,12 +1782,15 @@ class RetuszApp(ctk.CTk):
         old = (self.settings.method, self.settings.preview_side, self.settings.device, models.have_ai())
         old_dv = self.settings.default_view
         old_raw = self.settings.raw_profile
+        old_wm = self.settings.window_mode
         def saved():
             new = (self.settings.method, self.settings.preview_side, self.settings.device, models.have_ai())
             raw_changed = self.settings.raw_profile != old_raw
             if raw_changed:
                 rawio.set_profile(self.settings.raw_profile)
                 self.full_cache = None
+            if self.settings.window_mode != old_wm:
+                self.apply_window_mode(self.settings.window_mode)
             if new[2] != old[2]:
                 DEV.MODE = self.settings.device
                 DEV.ocl_configure(self.settings.device)
@@ -1642,15 +1853,20 @@ class RetuszApp(ctk.CTk):
                     added += 1
             self.series_lbl.configure(text=f"Seria\n{len(self.photos)} zdjęć")
             self._build_strip()
+            self._sync_welcome_card()
+            self._update_photo_badge()
             if self.library.winfo_ismapped():
                 self.library.refresh()
             self._set_status(f"Dodano {added} zdjęć do serii (łącznie: {len(self.photos)}).")
             return
 
         self.series, self.photos = Series.from_selection(paths)
-        self.settings.last_folder = str(self.series.folder); self.settings.save()
+        self.settings.add_recent_folder(self.series.folder); self.settings.save()
+        self.library.selected.clear()
+        self.library.browse_dir = self.series.folder.resolve()
         self.series_lbl.configure(text=f"Seria\n{len(self.photos)} zdjęć")
         self._build_strip()
+        self._sync_welcome_card()
         if self.series.reference and self.series.reference.exists():
             self.ref_enabled = True
             self.load_reference(self.series.reference, switch_view=True)
@@ -1707,7 +1923,10 @@ class RetuszApp(ctk.CTk):
 
     def open_path(self, path: Path, reference: Path | None = None):
         folder = path if path.is_dir() else path.parent
-        self.series = Series(folder); self.settings.last_folder = str(folder); self.settings.save()
+        self.series = Series(folder)
+        self.settings.add_recent_folder(folder); self.settings.save()
+        self.library.selected.clear()
+        self.library.browse_dir = folder.resolve()
         if reference:
             self.series.reference = reference; self.series.save()
             self.ref_enabled = True
@@ -1719,6 +1938,7 @@ class RetuszApp(ctk.CTk):
             self.photos = [path]
         self.series_lbl.configure(text=f"Seria\n{len(self.photos)} zdjęć")
         self._build_strip()
+        self._sync_welcome_card()
         if self.series.reference and self.series.reference.exists():
             self.ref_enabled = True
             self.load_reference(self.series.reference, switch_view=True)
@@ -1727,10 +1947,16 @@ class RetuszApp(ctk.CTk):
             if self.canvas_mode.get() != tgt:
                 self.canvas_mode.set(tgt); self._apply_canvas_layout()
             self._sync_ref_ui()
-        if self.photos: self.select(0)
-        else: self._set_status("W folderze nie ma zdjęć JPG/PNG/TIFF/NEF.")
+        if self.photos:
+            self.select(0)
+        else:
+            self.idx = -1
+            self._update_photo_badge()
+            self._set_status("W folderze nie ma zdjęć JPG/PNG/TIFF/RAW.")
+        if self.library.winfo_ismapped():
+            self.library.refresh()
         tw = imageio.raw_twins(folder) if path.is_dir() else 0
-        if tw: self.after(1500, lambda: self._set_status(f"Pominięto {tw} JPG z parą NEF o tej samej nazwie – edytujesz pliki NEF."))
+        if tw: self.after(1500, lambda: self._set_status(f"Pominięto {tw} JPG z parą RAW o tej samej nazwie – edytujesz pliki RAW."))
 
     def _sync_ref_ui(self):
         if not hasattr(self, "ref_info_lbl"): return
@@ -1915,6 +2141,8 @@ class RetuszApp(ctk.CTk):
     def _set_thumb(self, i, p, im):
         im.thumbnail((96, 54)); self.thumbs[p] = ctk.CTkImage(im, size=im.size)
         if i < len(self.thumb_btns) and self.photos[i] == p: self.thumb_btns[i].configure(image=self.thumbs[p])
+        if hasattr(self, "library"):
+            self.library.update_thumb(p, self.thumbs[p])
 
     def _thumb_text(self, p):
         name = p.name if len(p.name) <= 15 else p.name[:12] + "…"
@@ -1941,7 +2169,8 @@ class RetuszApp(ctk.CTk):
             eb.configure(border_color=T.BORDER, text_color=T.TEXT)
         self.idx = i; p = self.photos[i]; self.params = self.series.params_for(p)
         self._reset_history(); self.show_before = False; self._style_before()
-        self._load_params_into_ui(self.params); self._refresh_strip_marks(); self.fit = None
+        self._load_params_into_ui(self.params); self._refresh_strip_marks()
+        self._update_photo_badge(); self._sync_welcome_card(); self.fit = None
         self.result = None; self.frame = None; self.detail_raw = None; self.full_cache = None
         self.view_res.set_image(None, keep_view=False); self._set_status(f"Wczytuję {p.name}…")
         side = self.settings.preview_side
@@ -2229,6 +2458,8 @@ class RetuszApp(ctk.CTk):
     def _escape(self):
         if self._inline_entry is not None:
             self._close_inline_entry()
+        elif self.is_fullscreen:
+            self.toggle_fullscreen(False)
         elif self.panels_hidden:
             self.toggle_distraction_free(False)
         elif self.picking:
@@ -2431,6 +2662,7 @@ class RetuszApp(ctk.CTk):
         self._refresh_photo_ref_menu()
         self._show_light(); self._crop_ui_sync()
         self._update_override_label(); self._update_history_btns()
+        self._refresh_section_headers()
 
     def _set_sharpen_mode(self, label: str):
         inv = {v: k for k, v in DET.SHARPEN_MODES.items()}
@@ -2551,6 +2783,7 @@ class RetuszApp(ctk.CTk):
                 self.params.light_angle = float(np.degrees(np.arctan2(self.params.light_y, self.params.light_x)) % 360)
             self._show_light()
         self._set_pro_tip(key)
+        self._refresh_section_headers()
         self._changed()
 
     def _reset_slider(self, key):
@@ -2565,6 +2798,7 @@ class RetuszApp(ctk.CTk):
         self._style_slider_active(key, dv)
         if key in ("light_x", "light_y") and abs(self.params.light_x) <= 1e-4 and abs(self.params.light_y) <= 1e-4:
             self.params.light_angle = None; self.light_auto.select(); self._show_light()
+        self._refresh_section_headers()
         self._changed(discrete=True)
 
     # ================= nazwana lista Historii zmian (Undo / Redo / Skok do etapu) =================
@@ -3122,8 +3356,9 @@ class RetuszApp(ctk.CTk):
         for name, btn in (("lib", self.mod_lib_btn), ("dev", self.mod_dev_btn), ("cmp", self.mod_cmp_btn)):
             is_on = (name == active)
             btn.configure(
-                fg_color="#383842" if is_on else "transparent",
-                text_color=T.TEXT if is_on else T.MUTED,
+                fg_color="#4A3820" if is_on else "transparent",
+                hover_color="#594326" if is_on else T.BTN_HOVER,
+                text_color=T.ACCENT if is_on else T.MUTED,
                 font=T.font(11, "bold" if is_on else "normal"),
             )
 
