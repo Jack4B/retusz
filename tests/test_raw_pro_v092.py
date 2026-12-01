@@ -390,6 +390,7 @@ def test_settings_raw_profile_gui_wiring_and_version_092():
 
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    assert retusz.__version__ == "0.9.2"
-    assert pyproj["project"]["version"] == "0.9.2"
-    assert cargo["workspace"]["package"]["version"] == "0.9.2"
+    ver = tuple(int(x) for x in retusz.__version__.split(".")[:3])
+    assert ver >= (0, 9, 2)
+    assert pyproj["project"]["version"] == retusz.__version__
+    assert cargo["workspace"]["package"]["version"] == retusz.__version__
