@@ -4,7 +4,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 from . import theme as T
 from .. import models, export as EX, colorman as CM
-from ..settings import DEVICES, DEFAULT_VIEWS
+from ..settings import DEVICES, DEFAULT_VIEWS, RAW_PROFILES
 from ..engine import device
 
 class _Dialog(ctk.CTkToplevel):
@@ -64,9 +64,9 @@ class ModelDialog(_Dialog):
         self._cancel = True; self.on_done(False); self.destroy()
 
 class SettingsDialog(_Dialog):
-    """Ustawienia: Ogólne (podgląd, silnik, urządzenie, model) and Eksport (Format, JPG, profil, DPI, rozmiar, wyostrzanie, metadane)."""
+    """Ustawienia: Ogólne (podgląd, RAW, silnik, urządzenie, model) and Eksport (Format, JPG, profil, DPI, rozmiar, wyostrzanie, metadane)."""
     def __init__(self, master, settings, on_save):
-        super().__init__(master, "Ustawienia", 580, 780); self.s = settings; self.on_save = on_save
+        super().__init__(master, "Ustawienia", 580, 830); self.s = settings; self.on_save = on_save
         row_b = ctk.CTkFrame(self, fg_color=T.BG); row_b.pack(side="bottom", fill="x", padx=20, pady=(6, 14))
         T.button(row_b, "Zapisz", self.save, accent=True).pack(side="right")
         T.button(row_b, "Anuluj", self.destroy).pack(side="right", padx=8)
@@ -104,6 +104,8 @@ class SettingsDialog(_Dialog):
         self.out.insert(0, s.output_subfolder); self.out.grid(row=r, column=1, columnspan=2, sticky="ew"); r += 1
         T.label(g, "podfolder obok zdjęć; oryginały nie są nadpisywane", 11, T.MUTED).grid(row=r, column=1, columnspan=2, sticky="w"); r += 1
         self._lbl(g, "Podgląd", r); self.prev = self._menu(g, ["1200 px", "1600 px", "2400 px"], f"{s.preview_side} px", r); r += 1
+        self._lbl(g, "Wywołanie RAW", r)
+        self.raw_prof = self._menu(g, list(RAW_PROFILES.values()), RAW_PROFILES.get(s.raw_profile, RAW_PROFILES["camera"]), r); r += 1
         self._lbl(g, "Silnik", r); self.meth = self._menu(g, list(models.METHODS.values()), models.METHODS.get(s.method, models.METHODS["ai"]), r); r += 1
         self._lbl(g, "Obliczenia AI", r); self.dev = self._menu(g, list(DEVICES.values()), DEVICES.get(s.device, DEVICES["auto"]), r); r += 1
         self.dev_lbl = T.label(g, device.summary(), 11, T.MUTED, justify="left"); self.dev_lbl.grid(row=r, column=1, columnspan=2, sticky="w"); r += 1
@@ -204,6 +206,7 @@ class SettingsDialog(_Dialog):
         s = self.s; inv = lambda d, v: {b: a for a, b in d.items()}[v]
         s.output_subfolder = self.out.get().strip() or "Retusz"
         s.preview_side = int(self.prev.get().split()[0])
+        s.raw_profile = inv(RAW_PROFILES, self.raw_prof.get())
         s.method = inv(models.METHODS, self.meth.get()); s.show_mask = bool(self.mask.get())
         s.device = inv(DEVICES, self.dev.get())
         s.default_view = inv(DEFAULT_VIEWS, self.view.get())

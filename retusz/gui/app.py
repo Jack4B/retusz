@@ -1,4 +1,4 @@
-"""Retusz — studyjny edytor portretowy z rozwijanymi modułami, maską AI +/- i historią zmian (v0.9.1)."""
+"""Retusz — studyjny edytor portretowy z silnikiem RAW ProPhoto/ISP, rozwijanymi modułami i historią zmian (v0.9.2)."""
 from __future__ import annotations
 import queue, threading, traceback, sys
 from pathlib import Path
@@ -16,9 +16,9 @@ from .dialogs import (
     SettingsDialog, ModelDialog, ProgressDialog, ExportAsDialog,
     SelectiveCopyDialog, ShortcutsDialog,
 )
-from .. import imageio, models, batch, export, colorman as CM, presets as PR, __version__
+from .. import imageio, rawio, models, batch, export, colorman as CM, presets as PR, __version__
 from ..reference import Reference
-from ..settings import Settings, DEFAULT_VIEWS
+from ..settings import Settings, DEFAULT_VIEWS, RAW_PROFILES
 from ..sidecar import Series
 from ..engine.pipeline import Engine, Params
 from ..engine import render as R, color as C, device as DEV, modflows as MF, relight as RL
@@ -1074,7 +1074,23 @@ class RetuszApp(ctk.CTk):
             lbl = "0 — Brak oceny" if st_n == 0 else f"{st_n} {'★' * st_n}"
             sub_r.add_command(label=lbl, command=lambda s=st_n: self._set_current_rating(s))
         m.add_cascade(label="Ocena gwiazdkowa (0–5 ★)", menu=sub_r)
+        m.add_separator()
+        sub_raw = self._make_menu()
+        for rp_k, rp_lbl in RAW_PROFILES.items():
+            rmark = "✓ " if self.settings.raw_profile == rp_k else "   "
+            sub_raw.add_command(label=f"{rmark}{rp_lbl}", command=lambda k=rp_k: self.set_raw_profile(k))
+        m.add_cascade(label="Profil wywołania RAW", menu=sub_raw)
         self._popup_under(m, self.photo_menu_btn)
+
+    def set_raw_profile(self, mode: str):
+        if mode not in RAW_PROFILES:
+            return
+        self.settings.raw_profile = mode
+        self.settings.save()
+        self.full_cache = None
+        if 0 <= self.idx < len(self.photos) and rawio.is_raw(self.photos[self.idx]):
+            self.select(self.idx)
+        self._set_status(f"Profil wywołania RAW: {RAW_PROFILES[mode]}")
 
     def _show_view_menu(self):
         m = self._make_menu()
@@ -1557,8 +1573,13 @@ class RetuszApp(ctk.CTk):
     def open_settings(self):
         old = (self.settings.method, self.settings.preview_side, self.settings.device, models.have_ai())
         old_dv = self.settings.default_view
+        old_raw = self.settings.raw_profile
         def saved():
             new = (self.settings.method, self.settings.preview_side, self.settings.device, models.have_ai())
+            raw_changed = self.settings.raw_profile != old_raw
+            if raw_changed:
+                rawio.set_profile(self.settings.raw_profile)
+                self.full_cache = None
             if new[2] != old[2]:
                 DEV.MODE = self.settings.device
                 DEV.ocl_configure(self.settings.device)
@@ -1572,6 +1593,8 @@ class RetuszApp(ctk.CTk):
             if new != old:
                 self.setup_engine()
                 if self.idx >= 0: self.select(self.idx)
+            elif raw_changed and 0 <= self.idx < len(self.photos) and rawio.is_raw(self.photos[self.idx]):
+                self.select(self.idx)
             self.redraw_result()
         SettingsDialog(self, self.settings, saved)
 
