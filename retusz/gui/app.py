@@ -54,7 +54,8 @@ SLIDER_GROUPS = {
         ("skin_even", "Równanie skóry", 0, 100, "pct", 9, 0),
         ("deshine", "Redukcja połysku", 0, 100, "pct", 10, 0),
         ("blemish", "Niedoskonałości", 0, 100, "pct", 11, 0),
-        ("eyes_teeth", "Oczy i zęby", 0, 100, "pct", 12, 0),
+        ("under_eye", "Cienie pod oczami", 0, 100, "pct", 12, 0),
+        ("eyes_teeth", "Oczy i zęby", 0, 100, "pct", 13, 0),
     ],
     SLIDER_TABS[2]: [
         ("shadow_tone", "Ciepło cieni", -100, 100, "num", 0, 0),
@@ -69,8 +70,9 @@ SLIDER_GROUPS = {
         ("texture", "Struktura", -100, 100, "num", 1, 0),
         ("clarity", "Przejrzystość (LLF)", -100, 100, "num", 2, 0),
         ("denoise", "Odszumianie OKLab", 0, 100, "pct", 3, 0),
-        ("dehaze", "Zamglenie (Dehaze)", -100, 100, "num", 4, 0),
-        ("vignette", "Winieta", 0, 100, "pct", 5, 0),
+        ("grain", "Ziarno filmowe", 0, 100, "pct", 4, 0),
+        ("dehaze", "Zamglenie (Dehaze)", -100, 100, "num", 5, 0),
+        ("vignette", "Winieta", 0, 100, "pct", 6, 0),
     ],
     SLIDER_TABS[4]: [
         ("strength", "Siła kolorów wzorca", 0, 100, "pct", 0, 0),
@@ -128,6 +130,7 @@ SLIDER_HINTS: dict[str, tuple[str, str, str, str]] = {
     "skin_even": ("0%", "Wyrównaj plamy skóry ▶", "#9A9A9A", "#FFD54F"),
     "deshine": ("0%", "Usuń tłusty połysk ▶", "#9A9A9A", "#90CAF9"),
     "blemish": ("0%", "Usuń wypryski (zachowaj pory) ▶", "#9A9A9A", "#81C784"),
+    "under_eye": ("0%", "Rozjaśnij cienie pod oczami ▶", "#9A9A9A", "#FFE082"),
     "eyes_teeth": ("0%", "Tęczówka i biel zębów ▶", "#9A9A9A", "#E0E0E0"),
     "shadow_tone": ("◀ Chłodny błękit cieni", "Ciepły bursztyn cieni ▶", "#5C8AE6", "#E09A48"),
     "midtone_tone": ("◀ Chłodne półtony", "Złociste półtony ▶", "#6898E8", "#E6AC58"),
@@ -139,6 +142,7 @@ SLIDER_HINTS: dict[str, tuple[str, str, str, str]] = {
     "texture": ("◀ Wygładź detal", "Podkreśl mikrodetal ▶", "#90CAF9", "#FFB74D"),
     "clarity": ("◀ Miękki kontur", "Kontrast lokalny LLF ▶", "#9A9A9A", "#E0E0E0"),
     "denoise": ("0%", "Usuń szum koloru/cieni ▶", "#9A9A9A", "#81C784"),
+    "grain": ("0% (czysto)", "Organiczne ziarno 35 mm ▶", "#9A9A9A", "#D4B896"),
     "dehaze": ("◀ Mglisty blask", "Usuń mgłę / Głębia ▶", "#B0BEC5", "#64B5F6"),
     "vignette": ("0%", "Przyciemnij brzegi ▶", "#9A9A9A", "#E0E0E0"),
     "strength": ("0% (oryginał)", "100% (pełny wzorzec) ▶", "#9A9A9A", "#F5A33B"),
@@ -172,6 +176,7 @@ PRO_TIPS: dict[str, str] = {
     "skin_even": "Równanie skóry: wyrównuje niskoczęstotliwościowe plamy barwne między twarzą, szyją i dłońmi bez rozmywania porów.",
     "deshine": "Redukcja połysku (De-Shine SUV): separacja odbicia lustrzanego usuwająca tłusty błysk z czoła i nosa z transferem mikro-tekstury.",
     "blemish": "Niedoskonałości: dwupasmowy retusz punktowych wyprysków i przebarwień chroniący mikro-strukturę porów.",
+    "under_eye": "Cienie pod oczami: anatomicznie rozjaśnia zasinienia i dolinę łez względem tonu policzka, w 100% zachowując rzęsy i fakturę powieki.",
     "eyes_teeth": "Oczy i zęby: wzmacnia mikrokontrast tęczówki oraz naturalnie oczyszcza białka oczu i zęby na punktach anatomicznych.",
     "shadow_tone": "Ciepło cieni (3-Way Grading OKLab): w lewo (−) chłodny kinowy błękit w cieniach, w prawo (+) ciepły bursztyn.",
     "midtone_tone": "Ton półtonów (3-Way Grading OKLab): subtelne chłodzenie lub złocenie półtonów z automatyczną ochroną karnacji.",
@@ -182,7 +187,8 @@ PRO_TIPS: dict[str, str] = {
     "sharpen_amount": "Ostrość: wyostrzanie z morfologicznym ogranicznikiem obwódek (Clamped USM / Dekonwolucja RL / Krawędzie / Soft Focus).",
     "texture": "Struktura: w prawo (+) wydobywa drobny mikrodetal (rzęsy, tkaniny), w lewo (−) delikatnie zmiękcza wysokie częstotliwości.",
     "clarity": "Przejrzystość (Fast LLF): wieloskalowa piramida Laplace'a wzmacniająca kontrast lokalny z niskim poziomem obwódek.",
-    "denoise": "Odszumianie OKLab: usuwa kolorowy szum matrycy (chroma) i ziarnistość w cieniach z zachowaniem krawędzi.",
+    "denoise": "Odszumianie: szybkie odszumianie chrominancji prowadzone luminancją (bez rozlewania barw na krawędziach) oraz redukcja szumu cieni.",
+    "grain": "Ziarno filmowe: organiczne, monochromatyczne ziarno 35 mm skupione w półtonach (czyste czernie i światła, zero zafarbu koloru).",
     "dehaze": "Zamglenie (Dehaze): w prawo (+) usuwa mgiełkę i flarę pod światło, w lewo (−) dodaje miękką, powietrzną poświatę.",
     "vignette": "Winieta: przyciemnia brzegi kadru poza postacią, skupiając wzrok na portrecie.",
     "strength": "Siła kolorów wzorca: określa w ilu procentach zastosować dopasowanie barwne do wybranego wzorca lub tablicy ColorChecker.",
@@ -217,11 +223,11 @@ _HSL_MODES = {"Nasycenie": "hsl_sat", "Odcień": "hsl_hue", "Jasność": "hsl_lu
 _DEFAULTS = Params()
 _COPY_KEYS = (
     "strength", "skin", "exposure", "contrast", "brightness", "dehaze", "shadows", "highlights", "whites", "blacks",
-    "vignette", "db", "plastic", "clarity", "texture", "sharpen_amount", "sharpen_mode", "denoise",
+    "vignette", "db", "plastic", "clarity", "texture", "sharpen_amount", "sharpen_mode", "denoise", "grain",
     "light_angle", "light_x", "light_y", "bg_exposure", "saturation", "vibrance",
     "shadow_tone", "midtone_tone", "highlight_tone", "grading_balance",
     "hsl_green", "hsl_blue", "hsl_hue", "hsl_sat", "hsl_lum",
-    "skin_fill", "skin_even", "mixed_light", "skin_cast", "skin_hue", "deshine", "blemish", "eyes_teeth", "mask_hue_tol", "mask_protect",
+    "skin_fill", "skin_even", "mixed_light", "skin_cast", "skin_hue", "deshine", "blemish", "under_eye", "eyes_teeth", "mask_hue_tol", "mask_protect",
     "wide", "temp", "tint",
 )
 SLIDER_AREA_H = 442
@@ -301,6 +307,10 @@ class RetuszApp(ctk.CTk):
         self._pending_desc: str = ""
         self._hist_after = None
         self._hist_row_btns: list[ctk.CTkButton] = []
+        self._snapshots: list[tuple[str, dict]] = []
+        self._photo_snapshots: dict[Path, list[tuple[str, dict]]] = {}
+        self._snap_btns: list[ctk.CTkBaseClass] = []
+        self._active_snap: str | None = None
         self.tool = "brush"; self.tool_open = False; self.hline_on = False; self._hline = None; self._crop_drag = None; self._crop_live = None
         self._geo_after = None
         threading.Thread(target=self._worker, daemon=True).start()
@@ -657,13 +667,14 @@ class RetuszApp(ctk.CTk):
         b_z = T.button(act, "Zeruj", self.reset_adjustments, width=46)
         b_z.configure(height=24, font=T.font(10), corner_radius=6); b_z.pack(side="right", padx=(0, 3))
 
-        # Interaktywna lista „Historia zmian” na dole prawego doku (klik w etap skacze bezpośrednio do niego)
-        self.hist_card = ctk.CTkFrame(dock, fg_color=T.PANEL, corner_radius=7, height=96)
+        # Interaktywna lista „Historia zmian” + szybkie Migawki (A/B) na dole prawego doku
+        self.hist_card = ctk.CTkFrame(dock, fg_color=T.PANEL, corner_radius=7, height=118)
         self.hist_card.pack(side="bottom", fill="x", padx=8, pady=(0, 3))
         self.hist_card.pack_propagate(False)
         h_hdr = ctk.CTkFrame(self.hist_card, fg_color=T.PANEL, height=22)
         h_hdr.pack(fill="x", padx=6, pady=(3, 1))
         h_hdr.pack_propagate(False)
+        self.hist_hdr = h_hdr
         T.label(h_hdr, "Historia zmian", 10, T.TEXT, weight="bold").pack(side="left")
         self.hist_step_lbl = T.label(h_hdr, "Etap 0 / 0", 10, T.MUTED)
         self.hist_step_lbl.pack(side="left", padx=(6, 0))
@@ -673,6 +684,15 @@ class RetuszApp(ctk.CTk):
         self.undo_btn = T.button(h_hdr, "↶ Cofnij", self.undo, width=54)
         self.undo_btn.configure(height=20, font=T.font(9), corner_radius=5)
         self.undo_btn.pack(side="right", padx=(0, 3))
+        self.snap_add_btn = T.button(h_hdr, "+ Migawka", self.add_snapshot, width=62)
+        self.snap_add_btn.configure(height=20, font=T.font(9), corner_radius=5)
+        self.snap_add_btn.pack(side="right", padx=(0, 4))
+
+        self.snap_bar = ctk.CTkFrame(self.hist_card, fg_color=T.PANEL, height=22)
+        self.snap_bar.pack(fill="x", padx=6, pady=(0, 2))
+        self.snap_bar.pack_propagate(False)
+        self._refresh_snapshots_ui()
+
         self.hist_list = ctk.CTkScrollableFrame(
             self.hist_card, fg_color=T.CARD, height=62, corner_radius=5,
             scrollbar_button_color="#383842", scrollbar_button_hover_color="#4C4C58"
@@ -839,7 +859,7 @@ class RetuszApp(ctk.CTk):
         # ---- Moduł 1 ('Portret 3D') stopka: Światło 3D Auto i odczyt kąta ----
         f1 = self.slider_frames["Portret 3D"]
         pcell = ctk.CTkFrame(f1, fg_color=T.PANEL, corner_radius=6)
-        pcell.grid(row=13, column=0, sticky="ew", padx=3, pady=(5, 2))
+        pcell.grid(row=len(SLIDER_GROUPS["Portret 3D"]), column=0, sticky="ew", padx=3, pady=(5, 2))
         T.label(pcell, "Światło 3D:", 11, T.MUTED).pack(side="left", padx=(8, 6), pady=4)
         self.light_auto = ctk.CTkSwitch(
             pcell, text="Auto z analizy 3D", progress_color=T.ACCENT, text_color=T.TEXT, width=136,
@@ -1359,6 +1379,10 @@ class RetuszApp(ctk.CTk):
         self.sl_area.configure(fg_color=card)
         self.acc_scroll.configure(fg_color=card)
         self.hist_card.configure(fg_color=panel)
+        if hasattr(self, "hist_hdr"):
+            self.hist_hdr.configure(fg_color=panel)
+        if hasattr(self, "snap_bar"):
+            self.snap_bar.configure(fg_color=panel)
         self.hist_list.configure(fg_color=card)
         self.tip_box.configure(fg_color=panel)
         self.foot_panel.configure(fg_color=card)
@@ -2168,6 +2192,9 @@ class RetuszApp(ctk.CTk):
         for eb in getattr(self, "sec_eye_btns", {}).values():
             eb.configure(border_color=T.BORDER, text_color=T.TEXT)
         self.idx = i; p = self.photos[i]; self.params = self.series.params_for(p)
+        self._snapshots = list(self._photo_snapshots.get(p, []))
+        self._active_snap = None
+        self._refresh_snapshots_ui()
         self._reset_history(); self.show_before = False; self._style_before()
         self._load_params_into_ui(self.params); self._refresh_strip_marks()
         self._update_photo_badge(); self._sync_welcome_card(); self.fit = None
@@ -2939,6 +2966,92 @@ class RetuszApp(ctk.CTk):
             return
         self.jump_to_history(self._hist_idx + 1)
         self._set_status(f"Ponowiono: {self._hist_steps[self._hist_idx][0]}")
+
+    # ================= Migawki (Snapshots A / B / C — szybkie porównywanie wariantów) =================
+    def _refresh_snapshots_ui(self):
+        if not hasattr(self, "snap_bar"):
+            return
+        for w in self._snap_btns:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._snap_btns.clear()
+        if not self._snapshots:
+            lbl = T.label(self.snap_bar, "Migawki A/B: kliknij „+ Migawka”, aby zapisać wariant", 9, T.MUTED, anchor="w")
+            lbl.pack(side="left")
+            self._snap_btns.append(lbl)
+            return
+        for idx, (sname, _sdict) in enumerate(self._snapshots):
+            is_act = (self._active_snap == sname)
+            b = ctk.CTkButton(
+                self.snap_bar, text=sname, width=max(44, len(sname) * 7 + 12), height=19, corner_radius=5,
+                fg_color="#4A3820" if is_act else T.BTN,
+                hover_color="#594326" if is_act else T.BTN_HOVER,
+                text_color=T.ACCENT if is_act else T.TEXT,
+                border_width=1, border_color=T.ACCENT if is_act else T.BORDER,
+                font=T.font(9, "bold" if is_act else "normal"),
+                command=lambda n=sname: self.apply_snapshot(n),
+            )
+            b.bind("<Button-3>", lambda _e, n=sname: self.delete_snapshot(n))
+            b.pack(side="left", padx=(0, 3))
+            self._snap_btns.append(b)
+        if len(self._snapshots) >= 2:
+            clr = ctk.CTkButton(
+                self.snap_bar, text="✕", width=20, height=19, corner_radius=5,
+                fg_color="transparent", hover_color=T.BTN_HOVER, text_color=T.MUTED,
+                font=T.font(9), command=lambda: self.delete_snapshot(self._snapshots[-1][0]),
+            )
+            clr.pack(side="right")
+            self._snap_btns.append(clr)
+
+    def add_snapshot(self, name: str | None = None) -> str:
+        """Zapisuje bieżące parametry jako nazwaną Migawkę (Wariant A, B, C...) dla aktywnego zdjęcia."""
+        letters = "ABCDEFGH"
+        if not name:
+            used = {n for n, _ in self._snapshots}
+            name = next((f"Wariant {ch}" for ch in letters if f"Wariant {ch}" not in used), f"Wariant {len(self._snapshots) + 1}")
+        snap = self.params.to_dict()
+        # Update existing or append (max 5 visible chips for clean single-row bar)
+        self._snapshots = [(n, d) for n, d in self._snapshots if n != name]
+        if len(self._snapshots) >= 5:
+            self._snapshots.pop(0)
+        self._snapshots.append((name, snap))
+        self._active_snap = name
+        if 0 <= self.idx < len(self.photos):
+            self._photo_snapshots[self.photos[self.idx]] = list(self._snapshots)
+        self._refresh_snapshots_ui()
+        self._set_status(f"Zapisano migawkę „{name}” (PPM na wariancie usuwa).")
+        return name
+
+    def apply_snapshot(self, name: str) -> bool:
+        """Natychmiast przywraca zapisany wariant Migawki (z wpisem w Historii zmian)."""
+        found = next((d for n, d in self._snapshots if n == name), None)
+        if found is None:
+            return False
+        self._commit_history()
+        self._pending_desc = f"Migawka: {name}"
+        self.params = Params.from_dict(found)
+        self._active_snap = name
+        self.detail_raw = None; self.view_res.detail = None
+        self._load_params_into_ui(self.params)
+        self._refresh_snapshots_ui()
+        self._changed(discrete=True)
+        self._set_status(f"Przywrócono migawkę: {name}")
+        return True
+
+    def delete_snapshot(self, name: str) -> bool:
+        before = len(self._snapshots)
+        self._snapshots = [(n, d) for n, d in self._snapshots if n != name]
+        if len(self._snapshots) == before:
+            return False
+        if self._active_snap == name:
+            self._active_snap = None
+        if 0 <= self.idx < len(self.photos):
+            self._photo_snapshots[self.photos[self.idx]] = list(self._snapshots)
+        self._refresh_snapshots_ui()
+        self._set_status(f"Usunięto migawkę: {name}")
+        return True
 
     def copy_params(self):
         d = self.params.to_dict()
