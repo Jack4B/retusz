@@ -233,7 +233,10 @@ class Relight:
             fg = np.clip(guided_refine(I, (fg > 0.5).astype(np.float32), max(1, max(qw, qh)//300), 1e-3), 0, 1)
         return fg
 
-    def gain(self, qh, qw, Lq, amount, angle=None, rgb_q=None, light_x=None, light_y=None):
+    def refine_fg(self, qh, qw, Lq, rgb_q=None):
+        return self._refined_fg(qh, qw, Lq, rgb_q=rgb_q)
+
+    def gain(self, qh, qw, Lq, amount, angle=None, rgb_q=None, light_x=None, light_y=None, fg=None):
         """Multiplicative gain (relative) at qh x qw. Lq = rendered L (0..100) at the same size;
         rgb_q = optional rendered uint8 RGB at the same size for 3-channel colour edge snapping."""
         if amount <= 0: return np.zeros((qh, qw), np.float32)
@@ -244,7 +247,8 @@ class Relight:
             l = light_vec(ang)
         rs = lambda a: cv2.resize(a, (qw, qh), interpolation=cv2.INTER_LINEAR)
         n = rs(self.n); curv = rs(self.curv)
-        fg = self._refined_fg(qh, qw, Lq, rgb_q=rgb_q)
+        if fg is None:
+            fg = self._refined_fg(qh, qw, Lq, rgb_q=rgb_q)
         shade = np.clip(n@l - l[2], -0.8, 0.5)                      # flat, camera-facing = 0
         sb = max(qw, qh)/300                                         # spread inside the subject only
         shade = cv2.GaussianBlur(shade*fg, (0, 0), sb)/(cv2.GaussianBlur(fg, (0, 0), sb) + 1e-4)
@@ -267,12 +271,13 @@ class Relight:
         g = np.where(g > 0, g*np.clip((97-Lq)/25, 0, 1), g)          # no blown highlights
         return (amount*g).astype(np.float32)
 
-    def bg_gain(self, qh, qw, Lq, bg_exposure: float, skin_mask=None, rgb_q=None) -> np.ndarray:
+    def bg_gain(self, qh, qw, Lq, bg_exposure: float, skin_mask=None, rgb_q=None, fg=None) -> np.ndarray:
         """3D Background Separation: adjusts background exposure (-1..+1 -> +-0.75 EV) using the
         guided-filtered 3D subject matte + skin mask so the subject and face remain 100% untouched."""
         if abs(bg_exposure) <= 1e-4:
             return np.zeros((qh, qw), np.float32)
-        fg = self._refined_fg(qh, qw, Lq, rgb_q=rgb_q)
+        if fg is None:
+            fg = self._refined_fg(qh, qw, Lq, rgb_q=rgb_q)
         if skin_mask is not None:
             sk = skin_mask if skin_mask.shape[:2] == (qh, qw) else cv2.resize(skin_mask, (qw, qh), interpolation=cv2.INTER_LINEAR)
             fg = np.maximum(fg, sk)

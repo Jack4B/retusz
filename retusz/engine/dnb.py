@@ -177,39 +177,183 @@ def fast_guided(I, p, r, eps, s):
         a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR); b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
     return a*I + b
 
-def apply_dL(rgb8, dL, rows=256):
+_OETF_N = 4096
+_SQRT_U = np.linspace(0.0, 1.0, _OETF_N + 1, dtype=np.float32)
+_OETF_SQRT_LUT = _lin_to_srgb(_SQRT_U * _SQRT_U).astype(np.float32)
+_EOTF_256 = _srgb_to_lin(np.arange(256, dtype=np.float32) / 255.0).astype(np.float32)
+
+try:
+    import os, sys, numba as _nb
+    from ..paths import data_dir as _data_dir
+    os.environ.setdefault("NUMBA_CACHE_DIR", str(_data_dir() / "numba-cache"))
+    _DNB_CACHE = (not getattr(sys, "frozen", False)) or os.path.exists(__file__)
+    _HAVE_NB = True
+except Exception:  # pragma: no cover
+    _HAVE_NB = False
+
+if _HAVE_NB:
+    @_nb.njit(inline="always")
+    def _oetf_fast(v, lut):
+        if v <= 0.0:
+            return 0.0
+        if v >= 1.0:
+            return 1.0
+        pos = np.sqrt(v) * _OETF_N
+        idx = int(pos)
+        if idx >= _OETF_N:
+            return 1.0
+        frac = pos - idx
+        return lut[idx] + frac * (lut[idx + 1] - lut[idx])
+
+    @_nb.njit(parallel=True, fastmath=True, cache=_DNB_CACHE)
+    def _apply_dL_u8_nb(rgb8, dL, out8, eotf256, oetf_lut):
+        H, W, _ = rgb8.shape
+        for y in _nb.prange(H):
+            for x in range(W):
+                d = dL[y, x]
+                if d > -1e-3 and d < 1e-3:
+                    out8[y, x, 0] = rgb8[y, x, 0]
+                    out8[y, x, 1] = rgb8[y, x, 1]
+                    out8[y, x, 2] = rgb8[y, x, 2]
+                    continue
+                lr = eotf256[rgb8[y, x, 0]]
+                lg = eotf256[rgb8[y, x, 1]]
+                lb = eotf256[rgb8[y, x, 2]]
+                Y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+                L = 116.0 * (Y ** (1.0 / 3.0)) - 16.0 if Y > 0.008856 else 903.3 * Y
+                Ln = L + d
+                if Ln < 0.0:
+                    Ln = 0.0
+                elif Ln > 100.0:
+                    Ln = 100.0
+                if Ln > 8.0:
+                    t = (Ln + 16.0) / 116.0
+                    Yn = t * t * t
+                else:
+                    Yn = Ln / 903.3
+                g = Yn / (Y if Y > 1e-6 else 1e-6)
+                if g > 1.0:
+                    mx = lr if lr >= lg else lg
+                    if lb > mx:
+                        mx = lb
+                    cap = 0.98 / (mx if mx > 1e-6 else 1e-6)
+                    if cap < 1.0:
+                        cap = 1.0
+                    if g > cap:
+                        g = cap
+                o0 = _oetf_fast(lr * g, oetf_lut) * 255.0 + 0.5
+                o1 = _oetf_fast(lg * g, oetf_lut) * 255.0 + 0.5
+                o2 = _oetf_fast(lb * g, oetf_lut) * 255.0 + 0.5
+                out8[y, x, 0] = 0 if o0 < 0.0 else (255 if o0 > 255.0 else np.uint8(o0))
+                out8[y, x, 1] = 0 if o1 < 0.0 else (255 if o1 > 255.0 else np.uint8(o1))
+                out8[y, x, 2] = 0 if o2 < 0.0 else (255 if o2 > 255.0 else np.uint8(o2))
+
+    @_nb.njit(parallel=True, fastmath=True, cache=_DNB_CACHE)
+    def _apply_dL_u16_nb(rgb16, dL, out16, oetf_lut):
+        H, W, _ = rgb16.shape
+        inv65535 = 1.0 / 65535.0
+        for y in _nb.prange(H):
+            for x in range(W):
+                d = dL[y, x]
+                if d > -1e-3 and d < 1e-3:
+                    out16[y, x, 0] = rgb16[y, x, 0]
+                    out16[y, x, 1] = rgb16[y, x, 1]
+                    out16[y, x, 2] = rgb16[y, x, 2]
+                    continue
+                r = rgb16[y, x, 0] * inv65535
+                gg = rgb16[y, x, 1] * inv65535
+                b = rgb16[y, x, 2] * inv65535
+                lr = r / 12.92 if r <= 0.04045 else ((r + 0.055) / 1.055) ** 2.4
+                lg = gg / 12.92 if gg <= 0.04045 else ((gg + 0.055) / 1.055) ** 2.4
+                lb = b / 12.92 if b <= 0.04045 else ((b + 0.055) / 1.055) ** 2.4
+                Y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+                L = 116.0 * (Y ** (1.0 / 3.0)) - 16.0 if Y > 0.008856 else 903.3 * Y
+                Ln = L + d
+                if Ln < 0.0:
+                    Ln = 0.0
+                elif Ln > 100.0:
+                    Ln = 100.0
+                if Ln > 8.0:
+                    t = (Ln + 16.0) / 116.0
+                    Yn = t * t * t
+                else:
+                    Yn = Ln / 903.3
+                g = Yn / (Y if Y > 1e-6 else 1e-6)
+                if g > 1.0:
+                    mx = lr if lr >= lg else lg
+                    if lb > mx:
+                        mx = lb
+                    cap = 0.98 / (mx if mx > 1e-6 else 1e-6)
+                    if cap < 1.0:
+                        cap = 1.0
+                    if g > cap:
+                        g = cap
+                o0 = _oetf_fast(lr * g, oetf_lut) * 65535.0 + 0.5
+                o1 = _oetf_fast(lg * g, oetf_lut) * 65535.0 + 0.5
+                o2 = _oetf_fast(lb * g, oetf_lut) * 65535.0 + 0.5
+                out16[y, x, 0] = 0 if o0 < 0.0 else (65535 if o0 > 65535.0 else np.uint16(o0))
+                out16[y, x, 1] = 0 if o1 < 0.0 else (65535 if o1 > 65535.0 else np.uint16(o1))
+                out16[y, x, 2] = 0 if o2 < 0.0 else (65535 if o2 > 65535.0 else np.uint16(o2))
+
+
+def apply_dL(rgb, dL, rows=256):
     """Luminance-only change in linear light: every channel scaled by Y'/Y (chromaticity kept), never pushing a
-    channel above 0.98 by brightening. Pixels with |dL| < 1e-3 are returned bit-identical. Works in row strips
-    (24 Mpx originals: bounded memory)."""
-    out = rgb8.copy()
-    for y in range(0, rgb8.shape[0], rows):
+    channel above 0.98 by brightening. Pixels with |dL| < 1e-3 are returned bit-identical. Supports uint8 & uint16."""
+    is16 = (rgb.dtype == np.uint16)
+    if _HAVE_NB:
+        src_c = np.ascontiguousarray(rgb)
+        dL_c = np.ascontiguousarray(dL, np.float32)
+        out = np.empty_like(src_c)
+        if is16:
+            _apply_dL_u16_nb(src_c, dL_c, out, _OETF_SQRT_LUT)
+        else:
+            _apply_dL_u8_nb(src_c, dL_c, out, _EOTF_256, _OETF_SQRT_LUT)
+        return out
+
+    max_v = 65535.0 if is16 else 255.0
+    out = rgb.copy()
+    for y in range(0, rgb.shape[0], rows):
         d = dL[y:y+rows]; act = np.abs(d) > 1e-3
         if not act.any(): continue
-        lin = _srgb_to_lin(rgb8[y:y+rows][act].astype(np.float32)/255)
+        lin = _srgb_to_lin(rgb[y:y+rows][act].astype(np.float32) / max_v)
         Y = lin @ _LW; L = _Y_to_L(Y)
         g = _L_to_Y(np.clip(L + d[act], 0, 100))/np.maximum(Y, 1e-6)
         mx = lin.max(1)
         g = np.where(g > 1, np.minimum(g, np.maximum(1.0, 0.98/np.maximum(mx, 1e-6))), g)
-        blk = out[y:y+rows]; blk[act] = np.clip(_lin_to_srgb(lin*g[:, None])*255 + 0.5, 0, 255).astype(np.uint8)
+        blk = out[y:y+rows]
+        blk[act] = np.clip(_lin_to_srgb(lin*g[:, None])*max_v + 0.5, 0, max_v).astype(rgb.dtype)
     return out
 
+def _slice_mask_roi(skin: np.ndarray, H: int, W: int, x0: int, y0: int, x1: int, y1: int, tw: int, th: int) -> np.ndarray:
+    """Slice skin mask directly in its native (quarter/full) coordinates and resize ONLY the ROI (0 full-frame RAM)."""
+    sh, sw = skin.shape[:2]
+    if (sh, sw) == (H, W):
+        mc = skin[y0:y1, x0:x1].astype(np.float32)
+    else:
+        sx0 = max(0, int(np.floor(x0 * sw / max(W, 1))))
+        sy0 = max(0, int(np.floor(y0 * sh / max(H, 1))))
+        sx1 = min(sw, max(sx0 + 1, int(np.ceil(x1 * sw / max(W, 1)))))
+        sy1 = min(sh, max(sy0 + 1, int(np.ceil(y1 * sh / max(H, 1)))))
+        mc = skin[sy0:sy1, sx0:sx1].astype(np.float32)
+    interp = cv2.INTER_AREA if (mc.shape[1] > tw or mc.shape[0] > th) else cv2.INTER_LINEAR
+    return mc if mc.shape[:2] == (th, tw) else cv2.resize(mc, (tw, th), interpolation=interp)
+
 def dodge_burn_v2(rgb, skin, faces_px, lms_px, strength, method="guided"):
-    """Auto D&B on uint8 sRGB `rgb` (any resolution). skin: soft 0..1 mask (any size, resized here);
-    faces_px: [(x, y, w, h)] in rgb pixels; lms_px: list of 5x2 landmark arrays in rgb pixels, or None.
-    One region covers all faces; the change is feathered to zero at its border."""
+    """Auto D&B on uint8 or uint16 sRGB `rgb` (any resolution). skin: soft 0..1 mask (any size, sliced without
+    full-frame allocation); faces_px: [(x, y, w, h)] in rgb pixels; lms_px: list of 5x2 landmark arrays or None."""
     if strength <= 0 or not len(faces_px): return rgb
     H, W = rgb.shape[:2]
     x0 = max(0, int(min(x - 0.6*w for x, y, w, h in faces_px))); y0 = max(0, int(min(y - 0.4*h for x, y, w, h in faces_px)))
     x1 = min(W, int(max(x + 1.6*w for x, y, w, h in faces_px))); y1 = min(H, int(max(y + 1.9*h for x, y, w, h in faces_px)))
     if x1 - x0 < 8 or y1 - y0 < 8: return rgb
     fw = float(np.median([f[2] for f in faces_px]))
-    sm = skin if skin.shape[:2] == (H, W) else cv2.resize(skin.astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
-    crop = rgb[y0:y1, x0:x1]; mc = sm[y0:y1, x0:x1].astype(np.float32)
+    crop = rgb[y0:y1, x0:x1]
+    crop8 = (crop >> 8).astype(np.uint8) if crop.dtype == np.uint16 else crop
     k = min(8.0, DB_FACE_PX/max(fw, 1.0))                       # analysis scale: face = DB_FACE_PX (preview == export)
     aw, ah = max(8, round((x1-x0)*k)), max(8, round((y1-y0)*k))
     interp = cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC
-    La = lightness(cv2.resize(crop, (aw, ah), interpolation=interp))
-    ma = cv2.resize(mc, (aw, ah), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
+    La = lightness(cv2.resize(crop8, (aw, ah), interpolation=interp))
+    ma = _slice_mask_roi(skin, H, W, x0, y0, x1, y1, aw, ah)
     kx, ky = aw/(x1-x0), ah/(y1-y0)
     fa = [((x-x0)*kx, (y-y0)*ky, w*kx, h*ky) for x, y, w, h in faces_px]
     la = None if not lms_px else [(np.asarray(l, np.float32) - [x0, y0])*[kx, ky] for l in lms_px]
@@ -220,7 +364,7 @@ def dodge_burn_v2(rgb, skin, faces_px, lms_px, strength, method="guided"):
     field = cv2.resize(fa_, (x1-x0, y1-y0), interpolation=cv2.INTER_CUBIC)
     mask = cv2.resize(ma_, (x1-x0, y1-y0), interpolation=cv2.INTER_LINEAR)
     s = max(1.0, (x1-x0)/aw)
-    mask = np.clip(fast_guided_rgb(crop.astype(np.float32)/255.0, mask, max(2, round(3*s)), 1e-3, s), 0, 1)
+    mask = np.clip(fast_guided_rgb(crop8.astype(np.float32)/255.0, mask, max(2, round(3*s)), 1e-3, s), 0, 1)
     dL = field*mask
     m = max(4, int(0.15*fw))                                    # feather at the region border (not at image borders)
     wy = np.clip(np.minimum(np.arange(y1-y0), np.arange(y1-y0)[::-1])/m, 0, 1)

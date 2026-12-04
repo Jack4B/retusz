@@ -36,6 +36,61 @@ def load(path):
     rgb = np.asarray(im.convert("RGB"))
     return np.ascontiguousarray(rgb), {"icc_profile": icc, "exif": exif_raw}
 
+def load16(path):
+    """Returns true 16-bit (rgb uint16 HxWx3, meta) with EXIF orientation applied for 16-bit TIFF/PNG export.
+    Reads native 16-bit from RAW (rawio.load16), 16-bit TIFF (tifffile), or 16-bit PNG (OpenCV),
+    and cleanly promotes 8-bit inputs when needed."""
+    path = Path(path)
+    if rawio.is_raw(path):
+        return rawio.load16(path)
+    suf = path.suffix.lower()
+    icc = None; exif_raw = None; orient = 1
+    try:
+        with Image.open(path) as im:
+            icc = im.info.get("icc_profile")
+            exif_raw = im.info.get("exif")
+            exif = im.getexif()
+            orient = exif.get(ORIENTATION, 1)
+            if orient not in (0, 1):
+                exif[ORIENTATION] = 1
+                exif_raw = exif.tobytes()
+    except Exception:
+        pass
+    arr = None
+    if suf in (".tif", ".tiff"):
+        try:
+            import tifffile
+            raw_t = tifffile.imread(path)
+            if raw_t.dtype == np.uint16:
+                if raw_t.ndim == 2:
+                    arr = np.repeat(raw_t[..., None], 3, axis=2)
+                elif raw_t.ndim == 3 and raw_t.shape[2] >= 3:
+                    arr = raw_t[..., :3]
+        except Exception:
+            arr = None
+    elif suf == ".png":
+        try:
+            import cv2
+            raw_p = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            if raw_p is not None and raw_p.dtype == np.uint16:
+                if raw_p.ndim == 2:
+                    arr = np.repeat(raw_p[..., None], 3, axis=2)
+                elif raw_p.ndim == 3 and raw_p.shape[2] >= 3:
+                    arr = cv2.cvtColor(raw_p[..., :3], cv2.COLOR_BGR2RGB)
+        except Exception:
+            arr = None
+    if arr is not None:
+        if orient == 2: arr = np.fliplr(arr)
+        elif orient == 3: arr = np.rot90(arr, 2)
+        elif orient == 4: arr = np.flipud(arr)
+        elif orient == 5: arr = np.rot90(np.fliplr(arr), 1)
+        elif orient == 6: arr = np.rot90(arr, 3)
+        elif orient == 7: arr = np.rot90(np.fliplr(arr), 3)
+        elif orient == 8: arr = np.rot90(arr, 1)
+        return np.ascontiguousarray(arr, np.uint16), {"icc_profile": icc, "exif": exif_raw}
+    rgb8, meta = load(path)
+    return np.ascontiguousarray(rgb8.astype(np.uint16) * 257), meta
+
 def load_preview(path, side, with_icc=False):
     """Fast downscaled load (JPEG draft mode) for thumbnails and previews."""
     if rawio.is_raw(path): return rawio.load_preview(path, side, with_icc)

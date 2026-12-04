@@ -13,12 +13,21 @@ def export_one(engine: Engine, reference: Reference | None, photo, params, out_d
     dst = export.output_path(photo, out_dir, opts)
     if dst.resolve() == Path(photo).resolve():
         raise ValueError("Plik wyjściowy nadpisałby oryginał.")
-    rgb, meta = imageio.load(photo)
+    want16 = opts.format in ("tiff16", "png16")
+    if want16:
+        rgb16, meta = imageio.load16(photo)
+        rgb8 = (rgb16 >> 8).astype(np.uint8)
+    else:
+        rgb8, meta = imageio.load(photo)
+        rgb16 = None
     if fit is None:
         cc_flag = bool(reference is not None and getattr(reference, "colorchecker", False))
         ra = reference.analysis(engine, meta.get("icc_profile")) if reference is not None else None
-        fit = engine.fit(rgb, ra, colorchecker=cc_flag)
-    out, mask_q = engine.render(rgb, fit, params, return_mask=True)
+        fit = engine.fit(rgb8, ra, colorchecker=cc_flag)
+    if want16:
+        out, mask_q = engine.render16(rgb16, fit, params, return_mask=True)
+    else:
+        out, mask_q = engine.render(rgb8, fit, params, return_mask=True)
     if params.angle or params.crop is not None:
         out = G.apply(out, params.angle, params.crop)
         mask_q = G.apply(mask_q.astype(np.float32), params.angle, params.crop, interp=cv2.INTER_LINEAR)

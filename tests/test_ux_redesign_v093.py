@@ -130,6 +130,7 @@ def test_fullscreen_redesign_api_accordion_badge_and_version_093():
     # Clean version parity 0.9.3 across Python & Rust workspace
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    assert retusz.__version__ == "0.9.3"
-    assert pyproj["project"]["version"] == "0.9.3"
-    assert cargo["workspace"]["package"]["version"] == "0.9.3"
+    ver = tuple(int(x) for x in retusz.__version__.split(".")[:3])
+    assert ver >= (0, 9, 3)
+    assert pyproj["project"]["version"] == retusz.__version__
+    assert cargo["workspace"]["package"]["version"] == retusz.__version__

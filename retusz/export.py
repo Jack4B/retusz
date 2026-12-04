@@ -67,23 +67,32 @@ class ExportOptions:
         return SHARPEN_PRESETS.get(self.sharpen, (self.radius, self.amount, self.threshold))
 
 def resize_long_edge(rgb, long_edge):
-    """Gamma-correct downsizing in linear photon light (preserves catchlights and fine highlights)."""
+    """Gamma-correct downsizing in linear photon light (preserves catchlights and fine highlights).
+    Natively preserves uint8 and true 16-bit uint16 precision."""
     h, w = rgb.shape[:2]
     if not long_edge or max(h, w) <= long_edge: return rgb
     s = long_edge/max(h, w)
     nw, nh = max(1, round(w*s)), max(1, round(h*s))
-    lin = _SRGB_TO_LIN_256[rgb]
+    is16 = (rgb.dtype == np.uint16)
+    if is16:
+        x = rgb.astype(np.float32) * (1.0 / 65535.0)
+        lin = np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(np.float32)
+    else:
+        lin = _SRGB_TO_LIN_256[rgb]
     lin_small = cv2.resize(lin, (nw, nh), interpolation=cv2.INTER_AREA)
     lin_small = np.clip(lin_small, 0.0, 1.0)
     srgb = np.where(lin_small <= 0.0031308, lin_small * 12.92, 1.055 * np.power(lin_small, 1.0 / 2.4) - 0.055)
-    return (np.clip(srgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    max_v = 65535.0 if is16 else 255.0
+    return (np.clip(srgb, 0.0, 1.0) * max_v + 0.5).astype(rgb.dtype)
 
 def sharpen(rgb, radius, amount, threshold, skin_mask=None, skin_protect=0.6):
     """Halo-free clamped unsharp mask on luminance (Rec.709, no colour fringes): soft threshold,
-    reduced on skin, and clamped to the local 3x3 morphological envelope to prevent bright/dark
-    edge halos around glasses frames, eyelashes, and hair."""
+    reduced on skin, and clamped to the local 3x3 morphological envelope. Supports uint8 & uint16."""
     if amount <= 0: return rgb
-    Y = cv2.transform(rgb.astype(np.float32), np.array([[0.2126, 0.7152, 0.0722]], np.float32))
+    is16 = (rgb.dtype == np.uint16)
+    scale_in = np.float32(255.0 / 65535.0) if is16 else np.float32(1.0)
+    scale_out = np.float32(65535.0 / 255.0) if is16 else np.float32(1.0)
+    Y = cv2.transform(rgb.astype(np.float32) * scale_in, np.array([[0.2126, 0.7152, 0.0722]], np.float32))
     d = Y - cv2.GaussianBlur(Y, (0, 0), max(0.3, radius))
     if threshold > 0:
         t = threshold*0.5
@@ -92,13 +101,16 @@ def sharpen(rgb, radius, amount, threshold, skin_mask=None, skin_protect=0.6):
     if skin_mask is not None and skin_protect > 0:
         m = cv2.resize(skin_mask.astype(np.float32), (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR)
         d *= 1 - skin_protect*np.clip(m, 0, 1)
-    # Local 3x3 min/max envelope limiter (prevents halo overshoot at high-contrast step edges)
     k3 = np.ones((3, 3), np.uint8)
     y_min = cv2.erode(Y, k3)
     y_max = cv2.dilate(Y, k3)
     margin = float(min(6.0, 3.5 * amount))
     d = np.clip(Y + d, y_min - margin, y_max + margin) - Y
-    d16 = np.round(d).astype(np.int16)                    # integer add: much less memory traffic than float RGB
+    if is16:
+        d32 = np.round(d * scale_out).astype(np.int32)
+        out = rgb.astype(np.int32) + d32[..., None]
+        return np.clip(out, 0, 65535).astype(np.uint16)
+    d16 = np.round(d).astype(np.int16)
     out = rgb.astype(np.int16); out += d16[..., None]
     return np.clip(out, 0, 255).astype(np.uint8)
 
@@ -116,7 +128,7 @@ def output_path(photo, out_dir, opts: ExportOptions) -> Path:
     return Path(out_dir) / (Path(photo).stem + opts.suffix + ext)
 
 def finalize(rgb, meta, opts: ExportOptions, skin_mask=None):
-    """Returns (rgb, save kwargs). rgb is in the source colour space on input."""
+    """Returns (rgb, save kwargs). Preserves true uint16 precision when input is uint16."""
     out = resize_long_edge(rgb, opts.long_edge)
     sp = opts.sharpen_params()
     if sp: out = sharpen(out, *sp, skin_mask=skin_mask, skin_protect=opts.sharpen_skin)
@@ -124,7 +136,8 @@ def finalize(rgb, meta, opts: ExportOptions, skin_mask=None):
     if opts.profile == "keep":
         icc = src_icc
     else:
-        icc = CM.icc_bytes(opts.profile); out = CM.convert(out, src_icc, icc)
+        icc = CM.icc_bytes(opts.profile)
+        out = CM.convert16(out, src_icc, icc) if out.dtype == np.uint16 else CM.convert(out, src_icc, icc)
     kw = dict(quality=opts.quality, subsampling=SUBSAMPLING[opts.subsampling], optimize=True)
     if icc: kw["icc_profile"] = icc
     ex = _exif(meta, opts.metadata)
@@ -138,30 +151,35 @@ def save(path, rgb, meta, opts: ExportOptions, skin_mask=None):
     tmp = path.with_suffix(path.suffix + ".tmp")
     icc = kw.get("icc_profile")
     if opts.format == "tiff16":
-        out16 = (out.astype(np.uint16) * 257)
+        out16 = out if out.dtype == np.uint16 else (out.astype(np.uint16) * 257)
         tags = [(34675, 7, len(icc), icc, True)] if icc else ()
         tifffile.imwrite(tmp, out16, photometric="rgb", compression="zlib", extratags=tags)
     elif opts.format == "tiff8":
+        out8 = (out >> 8).astype(np.uint8) if out.dtype == np.uint16 else out
         tags = [(34675, 7, len(icc), icc, True)] if icc else ()
-        tifffile.imwrite(tmp, out, photometric="rgb", compression="zlib", extratags=tags)
+        tifffile.imwrite(tmp, out8, photometric="rgb", compression="zlib", extratags=tags)
     elif opts.format == "png16":
-        out16_bgr = cv2.cvtColor((out.astype(np.uint16) * 257), cv2.COLOR_RGB2BGR)
+        out16 = out if out.dtype == np.uint16 else (out.astype(np.uint16) * 257)
+        out16_bgr = cv2.cvtColor(out16, cv2.COLOR_RGB2BGR)
         ok, buf = cv2.imencode(".png", out16_bgr)
         if not ok:
             raise OSError("Nie udało się zapisać PNG 16-bit.")
         tmp.write_bytes(buf.tobytes())
     elif opts.format == "png":
+        out8 = (out >> 8).astype(np.uint8) if out.dtype == np.uint16 else out
         png_kw = {}
         if icc: png_kw["icc_profile"] = icc
         if kw.get("dpi"): png_kw["dpi"] = kw["dpi"]
-        Image.fromarray(out).save(tmp, "PNG", **png_kw)
+        Image.fromarray(out8).save(tmp, "PNG", **png_kw)
     elif opts.format == "webp":
+        out8 = (out >> 8).astype(np.uint8) if out.dtype == np.uint16 else out
         webp_kw = {"quality": opts.quality, "lossless": opts.quality >= 98}
         if icc: webp_kw["icc_profile"] = icc
         if kw.get("exif"): webp_kw["exif"] = kw["exif"]
-        Image.fromarray(out).save(tmp, "WEBP", **webp_kw)
+        Image.fromarray(out8).save(tmp, "WEBP", **webp_kw)
     else:
-        Image.fromarray(out).save(tmp, "JPEG", **kw)
+        out8 = (out >> 8).astype(np.uint8) if out.dtype == np.uint16 else out
+        Image.fromarray(out8).save(tmp, "JPEG", **kw)
     tmp.replace(path)
     return path
 

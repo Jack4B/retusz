@@ -37,7 +37,8 @@ class Params:
     texture: float = 0.0            # 'Struktura' -1..1 (fine high-frequency detail band)
     sharpen_amount: float = 0.0     # 'Ostrość' 0..1 (live in-editor & export sharpening)
     sharpen_mode: str = "portrait"  # 'Tryb wyostrzania': portrait | rl | edges | soft
-    denoise: float = 0.0            # 'Odszumianie' 0..1 (edge-preserving OKLab chroma + luma denoise)
+    denoise: float = 0.0            # 'Odszumianie' 0..1 (edge-preserving luminance-guided chroma + luma denoise)
+    grain: float = 0.0              # 'Ziarno filmowe' 0..1 (organic midtone-weighted monochrome film grain)
     light_angle: float | None = None  # 'Kierunek światła' in degrees, None = auto (from the reference)
     light_x: float = 0.0            # 'Światło 3D: Lewo ↔ Prawo' -1..1
     light_y: float = 0.0            # 'Światło 3D: Dół ↔ Góra' -1..1
@@ -60,6 +61,7 @@ class Params:
     skin_hue: float = 0.0           # 'Odcień skóry' -1..1 (OKLCh skin hue angle rotation: - = Róż/Czerwień, + = Złoty/Żółty)
     deshine: float = 0.0            # 'Redukcja połysku' 0..1 (Dichromatic SUV skin specular removal)
     blemish: float = 0.0            # 'Niedoskonałości' 0..1 (Two-band pore-preserving blemish auto-heal)
+    under_eye: float = 0.0          # 'Cienie pod oczami' 0..1 (Anatomical under-eye dark-circle softener)
     eyes_teeth: float = 0.0         # 'Oczy i zęby' 0..1 (Anatomical iris/sclera/teeth enhancement)
     mask_hue_tol: float = 0.0       # 'Zasięg odcienia maski AI' -1..1 (Mahalanobis skin colour & shadow range)
     mask_protect: float = 0.0       # 'Ochrona oczu i ust (AI)' 0..1 (Anatomical landmark eye/lip mask exclusion)
@@ -101,7 +103,7 @@ class Params:
         if p.light_angle is not None: p.light_angle = float(p.light_angle) % 360
         p.exposure = float(np.clip(p.exposure, -2.0, 2.0))
         for k in ("strength", "skin", "vignette", "db", "plastic", "skin_even", "mixed_light", "skin_cast",
-                  "deshine", "blemish", "eyes_teeth", "mask_protect", "sharpen_amount", "denoise", "wide"):
+                  "deshine", "blemish", "under_eye", "eyes_teeth", "mask_protect", "sharpen_amount", "denoise", "grain", "wide"):
             setattr(p, k, float(np.clip(getattr(p, k), 0, 1)))
         for k in ("contrast", "brightness", "dehaze", "texture", "shadows", "highlights", "whites", "blacks",
                   "clarity", "saturation", "vibrance", "shadow_tone", "midtone_tone", "highlight_tone",
@@ -486,31 +488,26 @@ class Engine:
             O = S + p.strength*(O-S)
             rgb = cv2.cvtColor(O.reshape(-1, 1, 3).astype(np.float32), cv2.COLOR_LAB2RGB).reshape(N, N, N, 3)
             rgb = np.clip(rgb, 0, 1)
-        # Photographic tone & colour edits in linear light + OKLab (work even when strength == 0)
+        # Fused single-roundtrip OKLab tone + skin + HSL8 + color grading + vibrance/saturation
         has_hsl8 = any(any(abs(v) > 1e-4 for v in getattr(p, hk)) for hk in ("hsl_hue", "hsl_sat", "hsl_lum"))
         has_grading = any((p.shadow_tone, p.midtone_tone, p.highlight_tone, p.hsl_green, p.hsl_blue, has_hsl8))
-        has_tone = any((p.exposure, p.contrast, p.brightness, p.dehaze, p.highlights, p.shadows, p.whites, p.blacks,
-                        p.saturation, p.vibrance, has_grading, is_skin and (p.skin_fill or p.skin_cast or p.skin_hue)))
-        if has_tone:
+        has_oklab = any((p.contrast, p.brightness, p.dehaze, p.highlights, p.shadows, p.whites, p.blacks,
+                         p.saturation, p.vibrance, has_grading, is_skin and (p.skin_fill or p.skin_cast or p.skin_hue)))
+        if p.exposure or has_oklab:
             lin = TN.srgb_to_lin(rgb)
-            if p.exposure: lin = TN.apply_exposure_lin(lin, p.exposure)
-            if p.contrast or p.brightness or p.dehaze or p.highlights or p.shadows or p.whites or p.blacks:
-                lin = TN.apply_tone_lin(lin, p.contrast, p.highlights, p.shadows, p.whites, p.blacks,
-                                        brightness=p.brightness, dehaze=p.dehaze)
-            if is_skin and p.skin_fill:
-                lin = TN.apply_skin_fill_oklch(lin, p.skin_fill)
-            if is_skin and (p.skin_cast or p.skin_hue):
-                lin = TN.apply_skin_oklch(lin, p.skin_cast, p.skin_hue)
-            if has_grading:
-                lin = TN.apply_color_grading_oklab(
-                    lin, shadow_tone=p.shadow_tone, highlight_tone=p.highlight_tone,
-                    hsl_green=p.hsl_green, hsl_blue=p.hsl_blue,
-                    midtone_tone=p.midtone_tone, grading_balance=p.grading_balance,
+            if p.exposure:
+                lin = TN.apply_exposure_lin(lin, p.exposure)
+            if has_oklab:
+                lin = TN.apply_oklab_chain(
+                    lin,
+                    contrast=p.contrast, highlights=p.highlights, shadows=p.shadows,
+                    whites=p.whites, blacks=p.blacks, brightness=p.brightness, dehaze=p.dehaze,
+                    skin_fill=p.skin_fill, skin_cast=p.skin_cast, skin_hue=p.skin_hue,
+                    shadow_tone=p.shadow_tone, midtone_tone=p.midtone_tone, highlight_tone=p.highlight_tone,
+                    grading_balance=p.grading_balance, hsl_green=p.hsl_green, hsl_blue=p.hsl_blue,
                     hsl_hue=p.hsl_hue, hsl_sat=p.hsl_sat, hsl_lum=p.hsl_lum,
-                    is_skin=is_skin,
+                    saturation=p.saturation, vibrance=p.vibrance, is_skin=is_skin,
                 )
-            if p.saturation or p.vibrance:
-                lin = TN.apply_color_oklab(lin, p.saturation, p.vibrance, is_skin=is_skin)
             rgb = TN.lin_to_srgb(lin)
         if p.temp or p.tint: rgb = WB.apply_bradford01(rgb, p.temp, p.tint)
         if p.wide > 0: rgb = rgb + p.wide*(wide_gamut_look(rgb) - rgb)
@@ -523,35 +520,73 @@ class Engine:
         key = (p.colour_key(), fit.method)
         if cache is not None and key in cache: return cache[key]
         o = fit.offset
-        luts = (self._bake_one(fit.glob, fit.d_zone, 1.0, 0, p, o, guard=fit.guard_bg, hue_k=fit.hue_k, standalone=sa, cc_lut_srgb=cc_lut),
-                self._bake_one(fit.skin, fit.d_zone, 0.3, 0.25, p, (o[0], o[1]*0.5, o[2]*0.5), is_skin=True, guard=fit.guard_skin, standalone=sa, cc_lut_srgb=cc_lut))
+        lut_bg = self._bake_one(fit.glob, fit.d_zone, 1.0, 0, p, o, guard=fit.guard_bg, hue_k=fit.hue_k, standalone=sa, cc_lut_srgb=cc_lut)
+        # In standalone or ColorChecker mode, if no skin-differentiating control is active, lut_sk == lut_bg (2x faster!)
+        has_hsl8 = any(any(abs(v) > 1e-4 for v in getattr(p, hk)) for hk in ("hsl_hue", "hsl_sat", "hsl_lum"))
+        skin_differs = bool(
+            (not sa and cc_lut is None)
+            or p.skin_fill or p.skin_cast or p.skin_hue or p.vibrance
+            or p.shadow_tone or p.midtone_tone or p.highlight_tone or p.hsl_green or p.hsl_blue or has_hsl8
+        )
+        if skin_differs:
+            lut_sk = self._bake_one(fit.skin, fit.d_zone, 0.3, 0.25, p, (o[0], o[1]*0.5, o[2]*0.5), is_skin=True, guard=fit.guard_skin, standalone=sa, cc_lut_srgb=cc_lut)
+        else:
+            lut_sk = lut_bg
+        luts = (lut_bg, lut_sk)
         if cache is not None:
             if len(cache) > 16: cache.clear()
             cache[key] = luts
         return luts
 
-    def render(self, src, fit: Fit, p: Params, db_enabled=True, return_mask=False, timings=None, preview=False):
-        """Apply a fit to src at its own resolution (preview or full-size)."""
-        T = timings if timings is not None else {}
-        t = time.perf_counter()
-        H, W = src.shape[:2]; qh, qw = max(2, H//4), max(2, W//4)
-        lut_bg, lut_sk = self.bake(fit, p)
-        q = cv2.resize(src, (qw, qh), interpolation=cv2.INTER_AREA)
+    @staticmethod
+    def _mask_cache_key(src8: np.ndarray, p: Params, faces_n):
+        H, W = src8.shape[:2]
+        fp = (
+            int(src8[0, 0, 0]), int(src8[H // 2, W // 2, 0]), int(src8[H // 2, W // 2, 1]),
+            int(src8[H // 4, W // 4, 2]), int(src8[max(0, 3 * H // 4 - 1), max(0, 3 * W // 4 - 1), 0]),
+        )
+        f_key = tuple(tuple(round(float(v), 4) for v in f) for f in (faces_n or ()))
+        ms_key = tuple(
+            (st.get("mode", "add"), round(float(st.get("size", 0.03)), 3),
+             round(float(st.get("softness", 0.4)), 2), len(st.get("points", ())))
+            for st in (p.mask_strokes or ())
+        )
+        return (
+            H, W, fp, f_key, round(float(p.mask_hue_tol), 3), round(float(p.mask_protect), 3),
+            ms_key, bool(not faces_n and abs(p.skin_fill) > 1e-4), bool(p.mixed_light > 1e-4),
+        )
+
+    def _prepare_quarter_maps(self, src8, fit: Fit, p: Params, lut_bg, lut_sk):
+        """Compute (or reuse cached) quarter-res skin mask + spatial gain map for both 8-bit and 16-bit rendering."""
+        H, W = src8.shape[:2]; qh, qw = max(2, H//4), max(2, W//4)
+        q = cv2.resize(src8, (qw, qh), interpolation=cv2.INTER_AREA)
         subj = fit.relight.fg if (fit.relight is not None and getattr(fit.relight, "fg", None) is not None) else None
         lms_n = getattr(fit, "lms_n", None)
-        mq_raw = skin_mask_fixed(
-            src, fit.faces_n, qh, qw, subject=subj,
-            hue_tol=p.mask_hue_tol, protect_features=p.mask_protect,
-            lms_n=lms_n, mask_strokes=p.mask_strokes,
-            fallback_chrominance=(not fit.faces_n and abs(p.skin_fill) > 1e-4),
-        )
         lms_q = [np.asarray(l, np.float32) * qw for l in lms_n] if lms_n else None
-        if p.mixed_light > 1e-4 and fit.faces_n:
-            mq_raw = SP.mixed_light_face_mask(q, mq_raw, [f*qw for f in fit.faces_n], lms_q=lms_q)
-            if p.mask_strokes:
-                mq_raw = apply_mask_strokes(mq_raw, p.mask_strokes, rgb_ref=q)
+
+        mcache = getattr(fit, "_mask_cache", None)
+        if mcache is None:
+            mcache = {}
+            fit._mask_cache = mcache
+        mkey = self._mask_cache_key(src8, p, fit.faces_n)
+        mq_raw = mcache.get(mkey)
+        if mq_raw is None:
+            mq_raw = skin_mask_fixed(
+                src8, fit.faces_n, qh, qw, subject=subj,
+                hue_tol=p.mask_hue_tol, protect_features=p.mask_protect,
+                lms_n=lms_n, mask_strokes=p.mask_strokes,
+                fallback_chrominance=(not fit.faces_n and abs(p.skin_fill) > 1e-4),
+            )
+            if p.mixed_light > 1e-4 and fit.faces_n:
+                mq_raw = SP.mixed_light_face_mask(q, mq_raw, [f*qw for f in fit.faces_n], lms_q=lms_q)
+                if p.mask_strokes:
+                    mq_raw = apply_mask_strokes(mq_raw, p.mask_strokes, rgb_ref=q)
+            if len(mcache) > 6:
+                mcache.clear()
+            mcache[mkey] = mq_raw
+
         skin_w = max(p.skin, 1.0 if (abs(p.skin_fill) > 1e-4 or p.skin_cast > 0 or abs(p.skin_hue) > 1e-4 or p.mixed_light > 1e-4) else 0.0)
-        mq = mq_raw*skin_w
+        mq = mq_raw * skin_w
         gain = np.zeros((qh, qw, 3), np.float32)
         need_vig = p.vignette > 0 and np.any(fit.vig_diff < 0)
         need_3d = p.plastic > 0 and fit.relight is not None
@@ -563,16 +598,17 @@ class Engine:
         if need_vig or need_3d or need_bg or need_mixed or need_even or need_deshine or need_clarity:
             base_q = R.render(q, lut_bg, lut_sk, mq, gain); lab_q = C.to_lab(base_q); Lq = lab_q[..., 0]
         if need_mixed:
-            gain += SP.mixed_light_gain(base_q, mq_raw, [f*qw for f in fit.faces_n], p.mixed_light, lms_q=lms_q)
+            gain += SP.mixed_light_gain(base_q, mq_raw, [f*qw for f in fit.faces_n], p.mixed_light, lms_q=lms_q, mask_ready=True)
         if need_even:
             gain += skin_even_gain(base_q, lab_q, mq_raw, [f*qw for f in fit.faces_n], p.skin_even * (1.0 - 0.55 * p.mixed_light))
         if need_deshine:
             gain += SP.deshine_gain(base_q, mq_raw, p.deshine)
+        fg_ref = fit.relight.refine_fg(qh, qw, Lq, rgb_q=base_q) if (need_3d or need_bg) else None
         if need_3d:
             gain += fit.relight.gain(qh, qw, Lq, p.plastic, p.light_angle, rgb_q=base_q,
-                                     light_x=p.light_x, light_y=p.light_y)[..., None]
+                                     light_x=p.light_x, light_y=p.light_y, fg=fg_ref)[..., None]
         if need_bg:
-            gain += fit.relight.bg_gain(qh, qw, Lq, p.bg_exposure, skin_mask=mq_raw, rgb_q=base_q)[..., None]
+            gain += fit.relight.bg_gain(qh, qw, Lq, p.bg_exposure, skin_mask=mq_raw, rgb_q=base_q, fg=fg_ref)[..., None]
         if need_clarity:
             gain += TN.clarity_gain(Lq, mq_raw, p.clarity)[..., None]
         if need_vig:
@@ -581,24 +617,56 @@ class Engine:
             gain += (p.vignette*dL/np.maximum(Lq, 8)*(1-mq_raw)).astype(np.float32)[..., None]
         if p.strokes:
             gain += (BRUSH_GAIN*brush_map(p.strokes, qh, qw))[..., None]
-        T["masks_s"] = time.perf_counter()-t; t = time.perf_counter()
-        out = R.render(src, lut_bg, lut_sk, mq, gain)
-        T["render_s"] = time.perf_counter()-t; t = time.perf_counter()
+        return mq_raw, mq, gain
+
+    def _apply_local_and_detail(self, out, mq_raw, fit: Fit, p: Params, db_enabled: bool):
+        """Apply healing brush, D&B v2, portrait details (blemish, under_eye, eyes/teeth), and strip detail/grain pass.
+        Natively supports both uint8 and true 16-bit uint16 images."""
+        W = out.shape[1]
         if p.heal_strokes:
             out = SP.apply_heal_strokes(out, p.heal_strokes)
         if db_enabled and p.db > 0 and fit.faces_n:
             lms = getattr(fit, "lms_n", None)
             out = _dodge_burn_region(out, mq_raw, [f*W for f in fit.faces_n], p.db, [l*W for l in lms] if lms else None)
-        if db_enabled and (p.blemish > 0 or p.eyes_teeth > 0) and fit.faces_n:
+        if db_enabled and (p.blemish > 0 or p.eyes_teeth > 0 or p.under_eye > 0) and fit.faces_n:
             lms = getattr(fit, "lms_n", None)
             out = SP.apply_portrait_details(out, mq_raw, [f*W for f in fit.faces_n],
                                             [l*W for l in lms] if lms else None,
-                                            blemish=p.blemish, eyes_teeth=p.eyes_teeth)
-        if p.sharpen_amount > 1e-4 or abs(p.texture) > 1e-4 or p.denoise > 1e-4:
+                                            blemish=p.blemish, eyes_teeth=p.eyes_teeth, under_eye=p.under_eye)
+        if p.sharpen_amount > 1e-4 or abs(p.texture) > 1e-4 or p.denoise > 1e-4 or p.grain > 1e-4:
             out = DET.apply_detail_pass(out, mq_raw, sharpen_amount=p.sharpen_amount,
-                                        sharpen_mode=p.sharpen_mode, texture=p.texture, denoise=p.denoise)
+                                        sharpen_mode=p.sharpen_mode, texture=p.texture,
+                                        denoise=p.denoise, grain=p.grain)
+        return out
+
+    def render(self, src, fit: Fit, p: Params, db_enabled=True, return_mask=False, timings=None, preview=False):
+        """Apply a fit to uint8 src at its own resolution (preview or full-size)."""
+        T = timings if timings is not None else {}
+        t = time.perf_counter()
+        lut_bg, lut_sk = self.bake(fit, p)
+        mq_raw, mq, gain = self._prepare_quarter_maps(src, fit, p, lut_bg, lut_sk)
+        T["masks_s"] = time.perf_counter()-t; t = time.perf_counter()
+        out = R.render(src, lut_bg, lut_sk, mq, gain)
+        T["render_s"] = time.perf_counter()-t; t = time.perf_counter()
+        out = self._apply_local_and_detail(out, mq_raw, fit, p, db_enabled)
         T["dodge_burn_s"] = time.perf_counter()-t
         return (out, mq_raw) if return_mask else out
+
+    def render16(self, src16, fit: Fit, p: Params, db_enabled=True, return_mask=False, timings=None):
+        """True end-to-end 16-bit (uint16) render pass for TIFF16 / PNG16 export with zero 8-bit quantization."""
+        if src16.dtype == np.uint8:
+            src16 = (src16.astype(np.uint16) * 257)
+        T = timings if timings is not None else {}
+        t = time.perf_counter()
+        lut_bg, lut_sk = self.bake(fit, p)
+        src8 = (src16 >> 8).astype(np.uint8)
+        mq_raw, mq, gain = self._prepare_quarter_maps(src8, fit, p, lut_bg, lut_sk)
+        T["masks_s"] = time.perf_counter()-t; t = time.perf_counter()
+        out16 = R.render16(src16, lut_bg, lut_sk, mq, gain)
+        T["render_s"] = time.perf_counter()-t; t = time.perf_counter()
+        out16 = self._apply_local_and_detail(out16, mq_raw, fit, p, db_enabled)
+        T["dodge_burn_s"] = time.perf_counter()-t
+        return (out16, mq_raw) if return_mask else out16
 
     # ---------- convenience ----------
     def process(self, src_rgb, ref: RefAnalysis, p: Params, timings=None):

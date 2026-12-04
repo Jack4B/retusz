@@ -373,6 +373,216 @@ def apply_color_grading_oklab(
     return oklab_to_lin_gamut(ok_out)
 
 
+def apply_oklab_chain(
+    lin,
+    contrast: float = 0.0,
+    highlights: float = 0.0,
+    shadows: float = 0.0,
+    whites: float = 0.0,
+    blacks: float = 0.0,
+    brightness: float = 0.0,
+    dehaze: float = 0.0,
+    skin_fill: float = 0.0,
+    skin_cast: float = 0.0,
+    skin_hue: float = 0.0,
+    shadow_tone: float = 0.0,
+    midtone_tone: float = 0.0,
+    highlight_tone: float = 0.0,
+    grading_balance: float = 0.0,
+    hsl_green: float = 0.0,
+    hsl_blue: float = 0.0,
+    hsl_hue=None,
+    hsl_sat=None,
+    hsl_lum=None,
+    saturation: float = 0.0,
+    vibrance: float = 0.0,
+    is_skin: bool = False,
+):
+    """Fused single-roundtrip OKLab tone + skin + 8-channel HSL + 3-way color grading + vibrance/saturation.
+    Eliminates up to 4 redundant Linear<->OKLab conversions and intermediate gamut clipping during 33^3 LUT baking."""
+    has_tone = bool(contrast or highlights or shadows or whites or blacks or brightness or dehaze)
+    has_sf = bool(is_skin and skin_fill)
+    has_sk = bool(is_skin and (skin_cast or skin_hue))
+    has_hsl8 = any(
+        x is not None and any(abs(float(v)) > 1e-4 for v in x)
+        for x in (hsl_hue, hsl_sat, hsl_lum)
+    )
+    has_grad = bool(shadow_tone or midtone_tone or highlight_tone or hsl_green or hsl_blue or has_hsl8)
+    has_col = bool(saturation or vibrance)
+    if not (has_tone or has_sf or has_sk or has_grad or has_col):
+        return np.asarray(lin, np.float32)
+
+    ok = lin_to_oklab(np.clip(lin, 0.0, 1.0))
+    L = np.clip(ok[..., 0], 0.0, 1.0)
+    a = ok[..., 1].copy()
+    b = ok[..., 2].copy()
+
+    # 1. Perceptual tone controls in OKLab L
+    if has_tone:
+        dL = np.zeros_like(L)
+        if brightness:
+            dL += np.float32(brightness * 0.34) * L * (1.0 - L) * (1.15 - 0.30 * L)
+        if dehaze:
+            dL -= np.float32(dehaze * 0.30) * L * (1.0 - 0.72 * (L ** 2))
+        if contrast:
+            piv = np.float32(0.58)
+            t = np.where(L <= piv, L / piv * 0.5, 0.5 + (L - piv) / (1.0 - piv) * 0.5)
+            dL += np.float32(contrast * 0.14) * np.sin(np.pi * t) * (2.0 * t - 1.0)
+        if shadows:
+            w_sh = np.clip(1.0 - L / 0.68, 0.0, 1.0) ** 2 * (1.0 - np.exp(-L / 0.06))
+            dL += np.float32(shadows * 0.20) * w_sh
+        if highlights:
+            w_hi = np.clip((L - 0.35) / 0.65, 0.0, 1.0) ** 2 * (1.0 - L ** 6)
+            dL += np.float32(highlights * 0.20) * w_hi
+        if blacks:
+            dL += np.float32(blacks * 0.15) * (1.0 - L) ** 3
+        if whites:
+            dL += np.float32(whites * 0.14) * (L ** 3)
+        L_new = np.clip(L + dL, 0.0, 1.0)
+        ratio = np.where(L > 1e-4, L_new / np.maximum(L, 1e-4), 1.0)
+        c_scale = np.clip(ratio, 0.65, 1.20)
+        if dehaze:
+            c_scale = np.clip(c_scale * (1.0 + np.float32(dehaze * 0.38) * (1.0 - 0.55 * L_new)), 0.45, 1.55)
+        hi_taper = np.where((L_new > L) & (L_new > 0.85),
+                            np.clip((1.0 - L_new) / np.maximum(1.0 - L, 0.08), 0.0, 1.0) ** 0.35, 1.0)
+        c_scale = (c_scale * hi_taper).astype(np.float32)
+        L = L_new.astype(np.float32)
+        a *= c_scale
+        b *= c_scale
+
+    # 2. Dedicated Skin Fill Light (OKLCh)
+    if has_sf:
+        sf = float(np.clip(skin_fill, -1.0, 1.0))
+        C = np.hypot(a, b)
+        h = np.arctan2(b, a)
+        w_dark_prot = np.clip((L - 0.20) / 0.11, 0.0, 1.0)
+        dh_skin = np.arctan2(np.sin(h - np.radians(48.0)), np.cos(h - np.radians(48.0)))
+        w_hue = np.exp(-((dh_skin / 1.05) ** 4)).astype(np.float32)
+        w_loc = (w_dark_prot * (0.35 + 0.65 * w_hue)).astype(np.float32)
+        if sf > 0.0:
+            t_hi = np.clip((0.91 - L) / 0.32, 0.0, 1.0)
+            w_hi = t_hi * t_hi * (3.0 - 2.0 * t_hi)
+            d = np.float32(0.175 * sf) * w_loc * w_hi
+            room = np.maximum(0.96 - L, 1e-4)
+            L_new = np.clip(L + np.minimum(d, room * (1.0 - np.exp(-d / room))), 0.0, 0.985)
+            ratio_l = L_new / np.maximum(L, 0.20)
+            k_c = np.clip(np.power(np.maximum(ratio_l, 1.0), 0.50), 1.0, 1.20)
+            hi_tame = 1.0 - 0.35 * np.clip((C - 0.095) / 0.055, 0.0, 1.0)
+            C_new = C * (1.0 + (k_c - 1.0) * hi_tame)
+        else:
+            w_neg = w_loc * (np.clip((L - 0.28) / 0.42, 0.0, 1.0) ** 1.10) * (1.0 - (L ** 12))
+            L_new = np.clip(L + np.float32(0.18 * sf) * w_neg, 0.0, 1.0)
+            c_rec = 1.0 + np.float32(0.08 * (-sf)) * w_neg * np.clip((0.09 - C) / 0.06, 0.0, 1.0)
+            C_new = C * c_rec
+        L = L_new.astype(np.float32)
+        a = (C_new * np.cos(h)).astype(np.float32)
+        b = (C_new * np.sin(h)).astype(np.float32)
+
+    # 3. Skin cast & hue rotation (OKLCh)
+    if has_sk:
+        C = np.hypot(a, b)
+        h = np.arctan2(b, a)
+        h_target = np.float32(np.radians(50.0))
+        dh = np.arctan2(np.sin(h - h_target), np.cos(h - h_target))
+        w_locus = np.exp(-((dh / 1.15) ** 4)) * np.clip(C / 0.015, 0.0, 1.0)
+        h_new = h - np.float32(skin_cast) * 0.88 * w_locus * dh + np.float32(skin_hue) * 0.16 * w_locus
+        c_excess = np.maximum(C - 0.11, 0.0)
+        C_new = C - np.float32(max(0.0, skin_cast)) * 0.35 * w_locus * c_excess
+        a = (C_new * np.cos(h_new)).astype(np.float32)
+        b = (C_new * np.sin(h_new)).astype(np.float32)
+
+    # 4. 8-channel HSL + 3-Way OKLab Color Grading
+    if has_grad:
+        if hsl_green or hsl_blue or has_hsl8:
+            C = np.hypot(a, b)
+            h = np.arctan2(b, a)
+            h_deg = np.degrees(h) % 360.0
+            dh_skin = np.abs(((h_deg - 50.0 + 180.0) % 360.0) - 180.0)
+            w_not_skin = np.float32(0.0) if is_skin else (1.0 - np.exp(-((dh_skin / 32.0) ** 4))).astype(np.float32)
+            c_gate = np.clip(C / 0.018, 0.0, 1.0).astype(np.float32)
+
+            if has_hsl8:
+                hh = [float(v) for v in (hsl_hue or (0.0,) * 8)]
+                hs = [float(v) for v in (hsl_sat or (0.0,) * 8)]
+                hl = [float(v) for v in (hsl_lum or (0.0,) * 8)]
+                d_h_tot = np.zeros_like(h)
+                c_mult_tot = np.ones_like(C)
+                d_l_tot = np.zeros_like(L)
+                for idx, (_, _, center_deg, width_deg) in enumerate(HSL_CHANNELS):
+                    vh = hh[idx] if idx < len(hh) else 0.0
+                    vs = hs[idx] if idx < len(hs) else 0.0
+                    vl = hl[idx] if idx < len(hl) else 0.0
+                    if abs(vh) <= 1e-4 and abs(vs) <= 1e-4 and abs(vl) <= 1e-4:
+                        continue
+                    dh_c = ((h_deg - center_deg + 180.0) % 360.0) - 180.0
+                    w_c = np.exp(-((dh_c / width_deg) ** 2)).astype(np.float32) * c_gate
+                    if is_skin:
+                        w_c = w_c * (0.28 if idx == 1 else 0.06)
+                    if abs(vh) > 1e-4:
+                        d_h_tot += np.radians(22.0 * vh) * w_c
+                    if abs(vs) > 1e-4:
+                        c_mult_tot *= np.clip(1.0 + (0.65 * vs if vs < 0 else 0.55 * vs) * w_c, 0.15, 1.75)
+                    if abs(vl) > 1e-4:
+                        d_l_tot += np.float32(0.085 * vl) * w_c * (1.0 - (L ** 6))
+                h = h + d_h_tot
+                C = C * c_mult_tot
+                L = np.clip(L + d_l_tot, 0.0, 1.0).astype(np.float32)
+
+            if hsl_green:
+                hg = float(np.clip(hsl_green, -1.0, 1.0))
+                dh_g = ((h_deg - 132.0 + 180.0) % 360.0) - 180.0
+                w_g = (np.exp(-((dh_g / 36.0) ** 2)) * np.clip(C / 0.022, 0.0, 1.0) * w_not_skin).astype(np.float32)
+                c_mult_g = np.clip(1.0 + (0.48 * hg if hg < 0 else 0.42 * hg) * w_g, 0.25, 1.65)
+                h = h + np.radians(-10.0 * hg) * w_g
+                L = np.clip(L + np.float32(0.045 * hg) * w_g, 0.0, 1.0).astype(np.float32)
+                C = C * c_mult_g
+
+            if hsl_blue:
+                hb = float(np.clip(hsl_blue, -1.0, 1.0))
+                dh_b = ((h_deg - 252.0 + 180.0) % 360.0) - 180.0
+                w_b = (np.exp(-((dh_b / 40.0) ** 2)) * np.clip(C / 0.018, 0.0, 1.0) * w_not_skin).astype(np.float32)
+                c_mult_b = np.clip(1.0 + (0.58 * hb if hb < 0 else 0.48 * hb) * w_b, 0.20, 1.65)
+                L = np.clip(L - np.float32(0.055 * hb) * w_b, 0.0, 1.0).astype(np.float32)
+                C = C * c_mult_b
+
+            a = (C * np.cos(h)).astype(np.float32)
+            b = (C * np.sin(h)).astype(np.float32)
+
+        piv = float(np.clip(0.55 - 0.20 * float(grading_balance or 0.0), 0.25, 0.82))
+        if shadow_tone:
+            st = np.float32(np.clip(shadow_tone, -1.0, 1.0)) * np.float32(0.38 if is_skin else 1.0)
+            w_sh = (np.clip(1.0 - L / max(piv + 0.25, 0.35), 0.0, 1.0) ** 2) * np.clip(L / 0.03, 0.0, 1.0)
+            a = a + st * np.float32(0.014) * w_sh
+            b = b + st * np.float32(0.036) * w_sh
+        if midtone_tone:
+            mt = np.float32(np.clip(midtone_tone, -1.0, 1.0)) * np.float32(0.45 if is_skin else 1.0)
+            w_mid = np.exp(-((L - piv) ** 2) / (2.0 * (0.22 ** 2))).astype(np.float32) * np.clip(L / 0.05, 0.0, 1.0) * (1.0 - L ** 8)
+            a = a + mt * np.float32(0.012) * w_mid
+            b = b + mt * np.float32(0.030) * w_mid
+        if highlight_tone:
+            ht = np.float32(np.clip(highlight_tone, -1.0, 1.0)) * np.float32(0.65 if is_skin else 1.0)
+            w_hi = (np.clip((L - (piv - 0.25)) / max(1.0 - (piv - 0.25), 0.25), 0.0, 1.0) ** 2) * (1.0 - (L ** 10))
+            a = a + ht * np.float32(0.010) * w_hi
+            b = b + ht * np.float32(0.034) * w_hi
+
+    # 5. Perceptual Saturation & Skin-Sparing Vibrance
+    if has_col:
+        C = np.hypot(a, b)
+        hue = np.degrees(np.arctan2(b, a)) % 360.0
+        dh = np.abs(((hue - 48.0 + 180.0) % 360.0) - 180.0)
+        skin_hue_w = np.clip(1.0 - dh / 28.0, 0.0, 1.0) * np.clip(C / 0.025, 0.0, 1.0)
+        prot = 0.35 if is_skin else (1.0 - 0.65 * skin_hue_w)
+        f = np.maximum(0.0, (1.0 + vibrance * np.clip(1.0 - C / 0.18, 0.0, 1.0) * prot) * (1.0 + saturation)).astype(np.float32)
+        a *= f
+        b *= f
+
+    ok_out = np.empty_like(ok)
+    ok_out[..., 0] = L
+    ok_out[..., 1] = a
+    ok_out[..., 2] = b
+    return oklab_to_lin_gamut(ok_out)
+
+
 def skin_ita_deg(rgb: np.ndarray, faces_n=()) -> float | None:
     """Compute Individual Typology Angle ITA° = arctan2(L* - 50, b*) * 180/pi in CIE 1976 LAB
     (Chardon, Cretois & Hourseau 1991) on clean facial skin.
