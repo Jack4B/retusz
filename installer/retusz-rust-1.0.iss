@@ -3,7 +3,7 @@
 ; Author: Jack4B
 
 #define MyAppName "Retusz"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Jack4B"
 #define MyAppURL "https://github.com/Jack4B/retusz"
 #define MyAppExeName "Retusz.exe"
@@ -22,7 +22,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
-OutputBaseFilename=Retusz-1.2.0-Setup-x64
+OutputBaseFilename=Retusz-1.3.0-Setup-x64
 SetupIconFile=..\retusz\assets\retusz.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64

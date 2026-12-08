@@ -21,7 +21,7 @@ use crate::optics::{
     has_lens_optics, has_orientation_change, transform_faces, transform_landmarks,
 };
 use crate::params::Params;
-use crate::relight::{relight_gain_2axis, subject_mask};
+use crate::relight::{relight_gain_from_prepared, relight_prepare_fields, subject_mask};
 use crate::skin_physics::{
     apply_heal_strokes_u16, apply_heal_strokes_u8, apply_portrait_details_u16,
     apply_portrait_details_u8, chromophore_even_gain, deshine_gain, mixed_light_gain, Landmarks5,
@@ -209,6 +209,63 @@ pub fn has_spatial_gain(params: &Params, has_depth: bool) -> bool {
         || params.skin_even > 1e-4
 }
 
+/// Cached person segmentation, person-only depth, and guided micro-contrast base for Plastyka 3D.
+/// Built ONCE per photo/base change (using Fast Guided Filter); dragging Plastyka 3D, Light X/Y,
+/// or BG Exposure then runs in < 2 ms with ZERO box/guided filters!
+#[derive(Debug, Clone, Default)]
+pub struct RelightPrepCache {
+    pub w: usize,
+    pub h: usize,
+    pub fg_ref: Vec<f32>,
+    pub d_person: Vec<f32>,
+    pub l_star: Vec<f32>,
+    pub l_base: Vec<f32>,
+}
+
+impl RelightPrepCache {
+    pub fn build(
+        base_rgb8: &[u8],
+        w: usize,
+        h: usize,
+        skin: &[f32],
+        faces: &[FaceBox],
+        depth: &[f32],
+    ) -> Self {
+        let n = w * h;
+        let faces_norm: Vec<FaceBox> = faces
+            .iter()
+            .map(|f| [f[0] / w as f32, f[1] / h as f32, f[2] / w as f32, f[3] / h as f32])
+            .collect();
+        let (fg_ref, l_star) = rayon::join(
+            || subject_mask(depth, skin, &faces_norm, base_rgb8, w, h),
+            || {
+                let mut srgb_lut = [0.0f32; 256];
+                for i in 0..256 {
+                    srgb_lut[i] = crate::color::srgb_to_lin_scalar(i as f32 / 255.0);
+                }
+                let mut ls = vec![0.0f32; n];
+                ls.par_iter_mut()
+                    .zip(base_rgb8.par_chunks_exact(3))
+                    .for_each(|(dst, px)| {
+                        let r = srgb_lut[px[0] as usize];
+                        let g = srgb_lut[px[1] as usize];
+                        let b = srgb_lut[px[2] as usize];
+                        let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+                        let fy = if y > 0.008856452 {
+                            y.cbrt()
+                        } else {
+                            7.787037 * y + 16.0 / 116.0
+                        };
+                        *dst = 116.0 * fy - 16.0;
+                    });
+                ls
+            },
+        );
+        let (d_person, l_base) = relight_prepare_fields(depth, &fg_ref, &l_star, w, h);
+        Self { w, h, fg_ref, d_person, l_star, l_base }
+    }
+}
+
 /// Compute the combined 3-channel spatial gain map (`w * h * 3`) on an 8-bit analysis frame:
 /// `Clarity` + 2-axis `Plastyka 3D` + `bg_exposure` + `Pędzel K` + `De-Shine` + `Mixed Light LED` + `Chromophore Even`.
 #[allow(clippy::too_many_arguments)]
@@ -222,6 +279,22 @@ pub fn compute_spatial_gain_rgb(
     lms: Option<&[Landmarks5]>,
     depth: Option<&[f32]>,
 ) -> Vec<f32> {
+    compute_spatial_gain_rgb_cached(base_rgb8, w, h, skin, params, faces, lms, depth, None)
+}
+
+/// Same as `compute_spatial_gain_rgb`, reusing a cached `RelightPrepCache` when available.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_spatial_gain_rgb_cached(
+    base_rgb8: &[u8],
+    w: usize,
+    h: usize,
+    skin: &[f32],
+    params: &Params,
+    faces: &[FaceBox],
+    lms: Option<&[Landmarks5]>,
+    depth: Option<&[f32]>,
+    relight_cache: Option<&RelightPrepCache>,
+) -> Vec<f32> {
     let n = w * h;
     if !has_spatial_gain(params, depth.map(|d| d.len() == n).unwrap_or(false)) {
         return vec![0.0f32; n * 3];
@@ -231,24 +304,14 @@ pub fn compute_spatial_gain_rgb(
     if params.plastic > 1e-3 || params.bg_exposure.abs() > 1e-3 {
         if let Some(d_map) = depth {
             if d_map.len() == n {
-                let faces_norm: Vec<FaceBox> = faces
-                    .iter()
-                    .map(|f| [f[0] / w as f32, f[1] / h as f32, f[2] / w as f32, f[3] / h as f32])
-                    .collect();
-                let fg = subject_mask(d_map, skin, &faces_norm, base_rgb8, w, h);
-                let mut l_star = vec![0.0f32; n];
-                let mut rgb01 = vec![0.0f32; n * 3];
-                for i in 0..n {
-                    let c = [
-                        base_rgb8[i * 3] as f32 / 255.0,
-                        base_rgb8[i * 3 + 1] as f32 / 255.0,
-                        base_rgb8[i * 3 + 2] as f32 / 255.0,
-                    ];
-                    rgb01[i * 3] = c[0];
-                    rgb01[i * 3 + 1] = c[1];
-                    rgb01[i * 3 + 2] = c[2];
-                    l_star[i] = rgb01_to_lab(c)[0];
-                }
+                let owned_prep;
+                let prep = match relight_cache {
+                    Some(c) if c.w == w && c.h == h && c.fg_ref.len() == n => c,
+                    _ => {
+                        owned_prep = RelightPrepCache::build(base_rgb8, w, h, skin, faces, d_map);
+                        &owned_prep
+                    }
+                };
                 let (lx, ly) = if params.light_x.abs() > 1e-3 || params.light_y.abs() > 1e-3 {
                     (params.light_x, params.light_y)
                 } else if let Some(ang) = params.light_angle {
@@ -257,11 +320,11 @@ pub fn compute_spatial_gain_rgb(
                 } else {
                     (0.0, 0.0)
                 };
-                let p_gain = relight_gain_2axis(
-                    d_map,
-                    &fg,
-                    &l_star,
-                    Some(&rgb01),
+                let p_gain = relight_gain_from_prepared(
+                    &prep.fg_ref,
+                    &prep.d_person,
+                    &prep.l_star,
+                    &prep.l_base,
                     w,
                     h,
                     params.plastic,

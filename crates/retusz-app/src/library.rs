@@ -360,7 +360,7 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
-                    ui.heading("Retusz 1.2 — Biblioteka Studio");
+                    ui.heading("Retusz 1.3 — Biblioteka Studio");
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new("Wybierz folder po lewej z „Ostatnich katalogów” lub kliknij „Otwórz folder…”")

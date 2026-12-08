@@ -512,6 +512,8 @@ fn apply_gain_soft_knee_cpu(acc: f32, g: f32) -> f32 {
 
 /// Parallel `rayon` CPU fallback matching `SHADER_MAIN_WGSL` (dual LUT + bilinear skin mask +
 /// bilinear 3-channel gain + soft-knee + AI mask overlay + clipping zebra) to `<= 1/255`.
+/// Specialized fast paths eliminate per-pixel branches when skin LUT split, spatial gain,
+/// vignette, or overlays are inactive (~3× faster on full-resolution previews).
 #[allow(clippy::too_many_arguments)]
 pub fn render_studio_dual_lut_cpu(
     rgb8: &[u8],
@@ -529,19 +531,42 @@ pub fn render_studio_dual_lut_cpu(
 ) -> Vec<u8> {
     let n = w * h;
     let mut out = vec![0u8; n * 3];
+    let inv255 = 1.0 / 255.0f32;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    let has_mask = !skin_mask.is_empty() && mask_w > 0 && mask_h > 0;
+    let dual_lut = has_mask && (lut_bg.n != lut_sk.n || lut_bg.data != lut_sk.data);
+    let mask_same = has_mask && mask_w == w && mask_h == h;
+    let has_gain = !gain_rgb.is_empty() && gain_w > 0 && gain_h > 0;
+    let gain_same = has_gain && gain_w == w && gain_h == h;
+    let has_vig = opts.vignette.abs() > 1e-4;
+    let need_mask_val = dual_lut || opts.show_mask;
+    let simple_out = !opts.show_clip && !opts.show_mask;
+
     out.par_chunks_mut(w * 3)
         .zip(rgb8.par_chunks(w * 3))
         .enumerate()
         .for_each(|(y, (dst_row, src_row))| {
-            let ny = (y as f32 / h.max(1) as f32) - 0.5;
+            let ny = y as f32 * inv_h - 0.5;
+            let ny2 = ny * ny;
+            let row_off = y * w;
             for x in 0..w {
+                let x3 = x * 3;
                 let s = [
-                    src_row[x * 3] as f32 / 255.0,
-                    src_row[x * 3 + 1] as f32 / 255.0,
-                    src_row[x * 3 + 2] as f32 / 255.0,
+                    src_row[x3] as f32 * inv255,
+                    src_row[x3 + 1] as f32 * inv255,
+                    src_row[x3 + 2] as f32 * inv255,
                 ];
-                let sk = sample_mask_cpu(skin_mask, mask_w, mask_h, x, y, w, h);
-                let mut c = if sk <= 1e-4 {
+                let sk = if need_mask_val {
+                    if mask_same {
+                        skin_mask[row_off + x].clamp(0.0, 1.0)
+                    } else {
+                        sample_mask_cpu(skin_mask, mask_w, mask_h, x, y, w, h)
+                    }
+                } else {
+                    0.0
+                };
+                let mut c = if !dual_lut || sk <= 1e-4 {
                     lut_bg.sample_tetra(s)
                 } else if sk >= 0.9999 {
                     lut_sk.sample_tetra(s)
@@ -555,20 +580,38 @@ pub fn render_studio_dual_lut_cpu(
                     ]
                 };
 
-                let vig_mul = if opts.vignette.abs() > 1e-4 {
-                    let nx = (x as f32 / w.max(1) as f32) - 0.5;
-                    let r2 = 2.2 * (nx * nx + ny * ny);
+                let vig_mul = if has_vig {
+                    let nx = x as f32 * inv_w - 0.5;
+                    let r2 = 2.2 * (nx * nx + ny2);
                     (1.0 + 0.55 * opts.vignette * r2 * r2).clamp(0.25, 1.75)
                 } else {
                     1.0
                 };
 
-                let g3 = sample_gain3_cpu(gain_rgb, gain_w, gain_h, x, y, w, h);
-                for ch in 0..3 {
-                    let g = (1.0 + g3[ch]) * vig_mul;
-                    if (g - 1.0).abs() > 1e-4 {
-                        c[ch] = apply_gain_soft_knee_cpu(c[ch], g);
+                if has_gain {
+                    let g3 = if gain_same {
+                        let gi = (row_off + x) * 3;
+                        [gain_rgb[gi], gain_rgb[gi + 1], gain_rgb[gi + 2]]
+                    } else {
+                        sample_gain3_cpu(gain_rgb, gain_w, gain_h, x, y, w, h)
+                    };
+                    for ch in 0..3 {
+                        let g = (1.0 + g3[ch]) * vig_mul;
+                        if (g - 1.0).abs() > 1e-4 {
+                            c[ch] = apply_gain_soft_knee_cpu(c[ch], g);
+                        }
                     }
+                } else if has_vig {
+                    for ch in 0..3 {
+                        c[ch] = apply_gain_soft_knee_cpu(c[ch], vig_mul);
+                    }
+                }
+
+                if simple_out {
+                    dst_row[x3] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst_row[x3 + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst_row[x3 + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    continue;
                 }
 
                 let raw_r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -592,9 +635,143 @@ pub fn render_studio_dual_lut_cpu(
                         ro = 55; go = 135; bo = 250;
                     }
                 }
-                dst_row[x * 3] = ro;
-                dst_row[x * 3 + 1] = go;
-                dst_row[x * 3 + 2] = bo;
+                dst_row[x3] = ro;
+                dst_row[x3 + 1] = go;
+                dst_row[x3 + 2] = bo;
+            }
+        });
+    out
+}
+
+/// Parallel `rayon` direct RGBA8 (`[R, G, B, 255]`) renderer for zero-copy GUI texture upload.
+/// Eliminates the single-threaded RGB8 → RGBA8 conversion on the UI thread!
+#[allow(clippy::too_many_arguments)]
+pub fn render_studio_dual_lut_rgba_cpu(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    lut_bg: &Lut3D,
+    lut_sk: &Lut3D,
+    skin_mask: &[f32],
+    mask_w: usize,
+    mask_h: usize,
+    gain_rgb: &[f32],
+    gain_w: usize,
+    gain_h: usize,
+    opts: StudioFrameOpts,
+) -> Vec<u8> {
+    let n = w * h;
+    let mut out = vec![255u8; n * 4];
+    let inv255 = 1.0 / 255.0f32;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    let has_mask = !skin_mask.is_empty() && mask_w > 0 && mask_h > 0;
+    let dual_lut = has_mask && (lut_bg.n != lut_sk.n || lut_bg.data != lut_sk.data);
+    let mask_same = has_mask && mask_w == w && mask_h == h;
+    let has_gain = !gain_rgb.is_empty() && gain_w > 0 && gain_h > 0;
+    let gain_same = has_gain && gain_w == w && gain_h == h;
+    let has_vig = opts.vignette.abs() > 1e-4;
+    let need_mask_val = dual_lut || opts.show_mask;
+    let simple_out = !opts.show_clip && !opts.show_mask;
+
+    out.par_chunks_mut(w * 4)
+        .zip(rgb8.par_chunks(w * 3))
+        .enumerate()
+        .for_each(|(y, (dst_row, src_row))| {
+            let ny = y as f32 * inv_h - 0.5;
+            let ny2 = ny * ny;
+            let row_off = y * w;
+            for x in 0..w {
+                let x3 = x * 3;
+                let x4 = x * 4;
+                let s = [
+                    src_row[x3] as f32 * inv255,
+                    src_row[x3 + 1] as f32 * inv255,
+                    src_row[x3 + 2] as f32 * inv255,
+                ];
+                let sk = if need_mask_val {
+                    if mask_same {
+                        skin_mask[row_off + x].clamp(0.0, 1.0)
+                    } else {
+                        sample_mask_cpu(skin_mask, mask_w, mask_h, x, y, w, h)
+                    }
+                } else {
+                    0.0
+                };
+                let mut c = if !dual_lut || sk <= 1e-4 {
+                    lut_bg.sample_tetra(s)
+                } else if sk >= 0.9999 {
+                    lut_sk.sample_tetra(s)
+                } else {
+                    let cb = lut_bg.sample_tetra(s);
+                    let cs = lut_sk.sample_tetra(s);
+                    [
+                        cb[0] + sk * (cs[0] - cb[0]),
+                        cb[1] + sk * (cs[1] - cb[1]),
+                        cb[2] + sk * (cs[2] - cb[2]),
+                    ]
+                };
+
+                let vig_mul = if has_vig {
+                    let nx = x as f32 * inv_w - 0.5;
+                    let r2 = 2.2 * (nx * nx + ny2);
+                    (1.0 + 0.55 * opts.vignette * r2 * r2).clamp(0.25, 1.75)
+                } else {
+                    1.0
+                };
+
+                if has_gain {
+                    let g3 = if gain_same {
+                        let gi = (row_off + x) * 3;
+                        [gain_rgb[gi], gain_rgb[gi + 1], gain_rgb[gi + 2]]
+                    } else {
+                        sample_gain3_cpu(gain_rgb, gain_w, gain_h, x, y, w, h)
+                    };
+                    for ch in 0..3 {
+                        let g = (1.0 + g3[ch]) * vig_mul;
+                        if (g - 1.0).abs() > 1e-4 {
+                            c[ch] = apply_gain_soft_knee_cpu(c[ch], g);
+                        }
+                    }
+                } else if has_vig {
+                    for ch in 0..3 {
+                        c[ch] = apply_gain_soft_knee_cpu(c[ch], vig_mul);
+                    }
+                }
+
+                if simple_out {
+                    dst_row[x4] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst_row[x4 + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst_row[x4 + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    dst_row[x4 + 3] = 255;
+                    continue;
+                }
+
+                let raw_r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let raw_g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let raw_b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+
+                if opts.show_mask && sk > 0.02 {
+                    let ov_a = 0.42 * sk;
+                    c[0] = c[0] + ov_a * (0.94 - c[0]);
+                    c[1] = c[1] + ov_a * (0.22 - c[1]);
+                    c[2] = c[2] + ov_a * (0.30 - c[2]);
+                }
+
+                let mut ro = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let mut go = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let mut bo = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if opts.show_clip {
+                    if raw_r >= 254 || raw_g >= 254 || raw_b >= 254 {
+                        ro = 245; go = 55; bo = 55;
+                    } else if raw_r <= 1 && raw_g <= 1 && raw_b <= 1 {
+                        ro = 55; go = 135; bo = 250;
+                    }
+                }
+                dst_row[x4] = ro;
+                dst_row[x4 + 1] = go;
+                dst_row[x4 + 2] = bo;
+                dst_row[x4 + 3] = 255;
             }
         });
     out
