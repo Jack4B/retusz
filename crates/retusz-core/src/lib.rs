@@ -11,6 +11,7 @@ pub mod dnb;
 pub mod export;
 pub mod geometry;
 pub mod histo;
+pub mod inpaint;
 pub mod params;
 pub mod pipeline;
 pub mod relight;

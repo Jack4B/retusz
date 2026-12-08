@@ -269,3 +269,80 @@ pub fn calibrate_from_patches(
         },
     }
 }
+
+/// Sample the 24 ColorChecker Classic patches (4 rows × 6 cols) from normalized 4-corner quad
+/// `[top_left, top_right, bottom_right, bottom_left]` using trimmed-median center patch sampling
+/// (rejecting specular micro-glare on glossy chart borders).
+pub fn sample_chart_from_quad(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    corners_norm: [[f32; 2]; 4],
+) -> ([[f32; 3]; 24], [[f32; 2]; 24], f32) {
+    let [tl, tr, br, bl] = corners_norm;
+    let wf = w as f32;
+    let hf = h as f32;
+    let chart_w_px = ((tr[0] - tl[0]) * wf).hypot((tr[1] - tl[1]) * hf);
+    let chart_h_px = ((bl[0] - tl[0]) * wf).hypot((bl[1] - tl[1]) * hf);
+    let patch_r = ((chart_w_px / 6.0).min(chart_h_px / 4.0) * 0.22).clamp(2.0, 28.0);
+    let ir = patch_r.round() as isize;
+
+    let mut measured = [[0.0f32; 3]; 24];
+    let mut centres = [[0.0f32; 2]; 24];
+    let mut rs = Vec::with_capacity(((ir * 2 + 1) * (ir * 2 + 1)) as usize);
+    let mut gs = Vec::with_capacity(rs.capacity());
+    let mut bs = Vec::with_capacity(rs.capacity());
+
+    for row in 0..4 {
+        let v = (row as f32 + 0.5) / 4.0;
+        for col in 0..6 {
+            let u = (col as f32 + 0.5) / 6.0;
+            let idx = row * 6 + col;
+            let nx = (1.0 - u) * (1.0 - v) * tl[0]
+                + u * (1.0 - v) * tr[0]
+                + u * v * br[0]
+                + (1.0 - u) * v * bl[0];
+            let ny = (1.0 - u) * (1.0 - v) * tl[1]
+                + u * (1.0 - v) * tr[1]
+                + u * v * br[1]
+                + (1.0 - u) * v * bl[1];
+            let cx = (nx * wf).clamp(0.0, (w.saturating_sub(1)) as f32);
+            let cy = (ny * hf).clamp(0.0, (h.saturating_sub(1)) as f32);
+            centres[idx] = [cx, cy];
+
+            rs.clear();
+            gs.clear();
+            bs.clear();
+            let cxi = cx.round() as isize;
+            let cyi = cy.round() as isize;
+            for dy in -ir..=ir {
+                let py = (cyi + dy).clamp(0, h as isize - 1) as usize;
+                for dx in -ir..=ir {
+                    let px = (cxi + dx).clamp(0, w as isize - 1) as usize;
+                    let off = (py * w + px) * 3;
+                    rs.push(rgb8[off]);
+                    gs.push(rgb8[off + 1]);
+                    bs.push(rgb8[off + 2]);
+                }
+            }
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let mid = rs.len() / 2;
+            measured[idx] = [rs[mid] as f32, gs[mid] as f32, bs[mid] as f32];
+        }
+    }
+    (measured, centres, patch_r)
+}
+
+/// Convenience helper: sample & calibrate a ColorChecker 24 directly from a 4-corner quad.
+pub fn calibrate_from_quad(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    corners_norm: [[f32; 2]; 4],
+) -> ChartCalibration {
+    let (measured, centres, r) = sample_chart_from_quad(rgb8, w, h, corners_norm);
+    calibrate_from_patches(&measured, None, centres, r)
+}
+

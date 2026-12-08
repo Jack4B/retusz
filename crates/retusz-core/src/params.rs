@@ -186,6 +186,10 @@ pub struct Params {
     #[serde(default)]
     pub mask_strokes: Vec<MaskStroke>,
     #[serde(default)]
+    pub object_removals: Vec<crate::inpaint::ObjectRemovalOp>,
+    #[serde(default)]
+    pub cc_measured: Option<[[f32; 3]; 24]>,
+    #[serde(default)]
     pub rating: u8,
     #[serde(default)]
     pub flag: i8,
@@ -193,6 +197,30 @@ pub struct Params {
     pub reference_path: Option<String>,
     #[serde(default)]
     pub ref_colorchecker: bool,
+}
+
+/// Selective copy/paste mask (`Kopiuj wybrane…` / `Ctrl+Shift+C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyGroups {
+    pub tone_wb: bool,
+    pub color_hsl_grading: bool,
+    pub portrait_3d: bool,
+    pub detail: bool,
+    pub reference_cc: bool,
+    pub crop: bool,
+}
+
+impl Default for CopyGroups {
+    fn default() -> Self {
+        Self {
+            tone_wb: true,
+            color_hsl_grading: true,
+            portrait_3d: true,
+            detail: true,
+            reference_cc: true,
+            crop: false,
+        }
+    }
 }
 
 impl Default for Params {
@@ -252,6 +280,8 @@ impl Default for Params {
             strokes: Vec::new(),
             heal_strokes: Vec::new(),
             mask_strokes: Vec::new(),
+            object_removals: Vec::new(),
+            cc_measured: None,
             rating: 0,
             flag: 0,
             reference_path: None,
@@ -282,11 +312,12 @@ impl Params {
         p
     }
 
-    /// Clear strictly per-photo fields (strokes, heal/mask strokes, straighten, crop, rating, flag, reference override).
+    /// Clear strictly per-photo fields (strokes, heal/mask/object removals, straighten, crop, rating, flag, reference override).
     pub fn strip_per_photo(&mut self) {
         self.strokes.clear();
         self.heal_strokes.clear();
         self.mask_strokes.clear();
+        self.object_removals.clear();
         self.angle = 0.0;
         self.crop = None;
         self.rating = 0;
@@ -300,6 +331,7 @@ impl Params {
         let strokes = self.strokes.clone();
         let heal_strokes = self.heal_strokes.clone();
         let mask_strokes = self.mask_strokes.clone();
+        let object_removals = self.object_removals.clone();
         let angle = self.angle;
         let crop = self.crop;
         let aspect = self.aspect.clone();
@@ -312,6 +344,7 @@ impl Params {
         self.strokes = strokes;
         self.heal_strokes = heal_strokes;
         self.mask_strokes = mask_strokes;
+        self.object_removals = object_removals;
         self.angle = angle;
         self.crop = crop;
         self.aspect = aspect;
@@ -319,6 +352,74 @@ impl Params {
         self.flag = flag;
         self.reference_path = reference_path;
         self.ref_colorchecker = ref_colorchecker;
+    }
+
+    /// Selective copy/paste of specific parameter groups (`Kopiuj wybrane…`).
+    pub fn copy_groups_from(&mut self, src: &Params, g: CopyGroups) {
+        if g.tone_wb {
+            self.exposure = src.exposure;
+            self.contrast = src.contrast;
+            self.brightness = src.brightness;
+            self.dehaze = src.dehaze;
+            self.highlights = src.highlights;
+            self.shadows = src.shadows;
+            self.whites = src.whites;
+            self.blacks = src.blacks;
+            self.clarity = src.clarity;
+            self.vignette = src.vignette;
+            self.temp = src.temp;
+            self.tint = src.tint;
+        }
+        if g.color_hsl_grading {
+            self.vibrance = src.vibrance;
+            self.saturation = src.saturation;
+            self.shadow_tone = src.shadow_tone;
+            self.midtone_tone = src.midtone_tone;
+            self.highlight_tone = src.highlight_tone;
+            self.grading_balance = src.grading_balance;
+            self.hsl_green = src.hsl_green;
+            self.hsl_blue = src.hsl_blue;
+            self.hsl_hue = src.hsl_hue;
+            self.hsl_sat = src.hsl_sat;
+            self.hsl_lum = src.hsl_lum;
+            self.wide = src.wide;
+        }
+        if g.portrait_3d {
+            self.db = src.db;
+            self.plastic = src.plastic;
+            self.light_angle = src.light_angle;
+            self.light_x = src.light_x;
+            self.light_y = src.light_y;
+            self.bg_exposure = src.bg_exposure;
+            self.skin_fill = src.skin_fill;
+            self.skin_even = src.skin_even;
+            self.mixed_light = src.mixed_light;
+            self.skin_cast = src.skin_cast;
+            self.skin_hue = src.skin_hue;
+            self.deshine = src.deshine;
+            self.blemish = src.blemish;
+            self.under_eye = src.under_eye;
+            self.eyes_teeth = src.eyes_teeth;
+            self.mask_hue_tol = src.mask_hue_tol;
+            self.mask_protect = src.mask_protect;
+        }
+        if g.detail {
+            self.denoise = src.denoise;
+            self.texture = src.texture;
+            self.sharpen_amount = src.sharpen_amount;
+            self.sharpen_mode = src.sharpen_mode.clone();
+            self.grain = src.grain;
+        }
+        if g.reference_cc {
+            self.strength = src.strength;
+            self.skin = src.skin;
+            self.cc_measured = src.cc_measured;
+        }
+        if g.crop {
+            self.angle = src.angle;
+            self.crop = src.crop;
+            self.aspect = src.aspect.clone();
+        }
     }
 
     /// Clamp all numeric sliders into their valid photographic ranges.

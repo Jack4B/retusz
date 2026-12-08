@@ -6,6 +6,7 @@
 
 pub mod depth;
 pub mod faces;
+pub mod inpaint_ai;
 pub mod models;
 
 #[cfg(test)]
@@ -82,5 +83,35 @@ mod tests {
         let face_d = dmap[60 * w + 80];
         let bg_d = dmap[5 * w + 5];
         assert!(face_d > bg_d + 0.4, "face depth {face_d} should stand out above bg {bg_d}");
+    }
+
+    #[test]
+    fn test_inpaint_tile_512_extraction_and_studio_removal() {
+        let (w, h) = (128usize, 128usize);
+        let mut rgb = vec![110u8; w * h * 3];
+        for y in 48..72 {
+            for x in 48..72 {
+                let i = (y * w + x) * 3;
+                rgb[i] = 240; rgb[i + 1] = 20; rgb[i + 2] = 20;
+            }
+        }
+        let op = retusz_core::inpaint::ObjectRemovalOp {
+            shapes: vec![retusz_core::inpaint::ObjectShape::Rect {
+                x0: 48.0 / 128.0,
+                y0: 48.0 / 128.0,
+                x1: 72.0 / 128.0,
+                y1: 72.0 / 128.0,
+            }],
+            mode: retusz_core::inpaint::InpaintMode::PatchMatch,
+            dilate_px: 2.0,
+            seed: 1,
+        };
+        let tile = inpaint_ai::prepare_inpaint_tile_512(&rgb, w, h, &op).unwrap();
+        assert_eq!(tile.image_nchw.len(), 3 * 512 * 512);
+        assert_eq!(tile.mask_nchw.len(), 512 * 512);
+        assert!(tile.mask_nchw.iter().any(|&v| v > 0.5));
+        let cleaned = inpaint_ai::remove_objects_studio_u8(&rgb, w, h, &[op]);
+        let ci = (60 * w + 60) * 3;
+        assert!((cleaned[ci] as i32 - 110).abs() < 15);
     }
 }
