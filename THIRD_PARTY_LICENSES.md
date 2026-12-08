@@ -43,6 +43,8 @@ Kod własny aplikacji **Retusz** (Python + Rust, autor: **Jack4B**) udostępnian
 - **Demozaikowanie gradientowe Bayera (Studio RAW 16-bit)**: H. S. Malvar, L. He, R. Cutler, *IEEE ICASSP*, 2004.
 - **Inpainting niskoczęstotliwościowy + transfer porów**: A. Telea, *JGT*, 2004 (OpenCV, Apache-2.0) połączony z separacją częstotliwości i dopasowaniem tekstury otoczenia.
 - **Wieloskalowy PatchMatch i bezszwowe klonowanie gradientów Poissona (Usuwanie obiektów AI)**: C. Barnes, E. Shechtman, A. Finkelstein, D. B. Goldman, *ACM SIGGRAPH*, 2009; Y. Wexler, E. Shechtman, M. Irani, *IEEE TPAMI*, 2007; P. Pérez, M. Gangnet, A. Blake, *ACM SIGGRAPH*, 2003 (zaimplementowane w całości od podstaw w Rust).
+- **Monotoniczna krzywa sześcienna Hermite'a (Krzywa tonalna RGB)**: F. N. Fritsch, R. E. Carlson, *SIAM J. Numer. Anal.*, 1980 (zaimplementowana od podstaw w Rust).
+- **Model radialnej dystorsji obiektywu (Optyka)**: D. C. Brown (1966) / A. E. Conrady (1919) (zaimplementowany od podstaw w Rust).
 - **Klasyczny transfer barw (bez AI)**: E. Reinhard i in. (2001); F. Pitié, A. Kokaram (MKL / IDT, 2005/2007).
 
 Pliki testowe RAW (Nikon D750, D700) pochodzą z https://raw.pixls.us (CC0 1.0) i nie są dołączone do repozytorium.

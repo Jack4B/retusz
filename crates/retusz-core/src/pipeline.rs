@@ -10,10 +10,16 @@
 
 use crate::color::{lab_to_rgb01, lin_to_srgb, rgb01_to_lab, srgb_to_lin, Lut3D};
 use crate::colorchecker::calibrate_from_patches;
+use crate::cube_lut::load_cube_lut_cached;
 use crate::detail::{apply_detail_u16, apply_detail_u8};
 use crate::dnb::{apply_mask_strokes, brush_map, dodge_burn_v2, dodge_burn_v2_u16, skin_mask, FaceBox};
 use crate::geometry::clamp_crop;
 use crate::inpaint::{apply_object_removals_u16, apply_object_removals_u8};
+use crate::masks::{apply_local_masks_u16, apply_local_masks_u8, has_active_local_masks};
+use crate::optics::{
+    apply_lens_optics_u16, apply_lens_optics_u8, apply_orientation_rgb, apply_orientation_scalar,
+    has_lens_optics, has_orientation_change, transform_faces, transform_landmarks,
+};
 use crate::params::Params;
 use crate::relight::{relight_gain_2axis, subject_mask};
 use crate::skin_physics::{
@@ -23,6 +29,7 @@ use crate::skin_physics::{
 use crate::tone::{apply_exposure_lin, apply_oklab_chain, clarity_gain};
 use crate::wb::{apply_bradford01_mat, bradford_matrix};
 use rayon::prelude::*;
+use std::path::Path;
 
 /// Reference colour statistics (mean & std of CIELAB L*, a*, b*) for optional reference matching.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +89,17 @@ fn bake_single_lut(
     };
     let wb_mat = (params.temp.abs() > 1e-6 || params.tint.abs() > 1e-6)
         .then(|| bradford_matrix(params.temp, params.tint));
+    let baked_curve = params.curve.bake();
+    let ext_cube = if params.cube_lut_strength > 1e-4 {
+        params
+            .cube_lut_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|p| load_cube_lut_cached(Path::new(p)).ok())
+    } else {
+        None
+    };
+    let cube_strength = params.cube_lut_strength.clamp(0.0, 1.0);
 
     lut.data.par_iter_mut().for_each(|rgb| {
         let s0 = if let Some(ref cc) = cc_lut {
@@ -114,7 +132,14 @@ fn bake_single_lut(
         let mut lin = srgb_to_lin(s);
         lin = apply_exposure_lin(lin, params.exposure);
         lin = apply_oklab_chain(lin, params, is_skin);
-        *rgb = lin_to_srgb(lin);
+        let mut out_srgb = lin_to_srgb(lin);
+        if !baked_curve.identity {
+            out_srgb = baked_curve.apply_rgb(out_srgb);
+        }
+        if let Some(ref cube) = ext_cube {
+            out_srgb = cube.sample_blended(out_srgb, cube_strength);
+        }
+        *rgb = out_srgb;
     });
 
     if has_ref {
@@ -315,21 +340,61 @@ pub fn render_photo_cpu_ex(
     if w == 0 || h == 0 || rgb8.len() != w * h * 3 {
         return (rgb8.to_vec(), w, h);
     }
+
+    // -1. Lossless Orientation (rotate_90 / flip_h / flip_v) + Lens Optics (distortion / CA / defringe)
+    let (mut src_owned, w, h, faces_vec, lms_vec, depth_vec) =
+        if has_orientation_change(params) {
+            let (rot_rgb, nw, nh) =
+                apply_orientation_rgb(rgb8, w, h, params.rotate_90, params.flip_h, params.flip_v);
+            let rf = transform_faces(faces, w, h, params.rotate_90, params.flip_h, params.flip_v);
+            let rl = lms.map(|l| {
+                transform_landmarks(l, w, h, params.rotate_90, params.flip_h, params.flip_v)
+            });
+            let rd = depth.and_then(|d| {
+                if d.len() == w * h {
+                    Some(
+                        apply_orientation_scalar(
+                            d,
+                            w,
+                            h,
+                            params.rotate_90,
+                            params.flip_h,
+                            params.flip_v,
+                        )
+                        .0,
+                    )
+                } else {
+                    None
+                }
+            });
+            (Some(rot_rgb), nw, nh, Some(rf), rl, rd)
+        } else {
+            (None, w, h, None, None, None)
+        };
+    if has_lens_optics(params) {
+        let cur = src_owned.as_deref().unwrap_or(rgb8);
+        src_owned = Some(apply_lens_optics_u8(cur, w, h, params));
+    }
+    let src_rgb8 = src_owned.as_deref().unwrap_or(rgb8);
+    let faces = faces_vec.as_deref().unwrap_or(faces);
+    let lms = lms_vec.as_deref().or(lms);
+    let depth = depth_vec.as_deref().or(depth);
+
     let n = w * h;
     let mut skin = if !faces.is_empty() {
-        skin_mask(rgb8, w, h, faces)
+        skin_mask(src_rgb8, w, h, faces)
     } else {
         vec![0.0f32; n]
     };
     if !params.mask_strokes.is_empty() {
-        skin = apply_mask_strokes(&skin, w, h, &params.mask_strokes, Some(rgb8));
+        skin = apply_mask_strokes(&skin, w, h, &params.mask_strokes, Some(src_rgb8));
     }
 
     // 0. Content-Aware Object Removal (Obiekt O) before local D&B/healing
     let clean_src = if !params.object_removals.is_empty() {
-        apply_object_removals_u8(rgb8, w, h, &params.object_removals)
+        apply_object_removals_u8(src_rgb8, w, h, &params.object_removals)
     } else {
-        rgb8.to_vec()
+        src_rgb8.to_vec()
     };
 
     // 1. Dodge & Burn v2 + Portrait Details (blemish/under_eye/eyes_teeth) + Healing Brush (Q)
@@ -424,6 +489,11 @@ pub fn render_photo_cpu_ex(
             }
         });
 
+    // 3.5 Local Adjustment Masks (`Maski L` — Linear Gradient & Radial Mask)
+    if has_active_local_masks(&params.local_masks) {
+        out = apply_local_masks_u8(&out, w, h, &params.local_masks);
+    }
+
     // 4. Strip-based Studio Detail (denoise, texture, 4-mode sharpen, 35 mm grain)
     if params.denoise > 1e-4
         || params.texture.abs() > 1e-4
@@ -466,8 +536,9 @@ pub fn render_photo_cpu_ex(
 }
 
 /// True 16-bit end-to-end studio rendering pipeline (`u16` 0..65535 -> `u16` 0..65535).
-/// Zero intermediate 8-bit quantization across Object Removal, D&B, portrait details, heal brush, dual tetrahedral LUTs,
-/// 3-channel spatial gain, vignette, and strip-based Detail pass (for genuine 16-bit TIFF/PNG export).
+/// Zero intermediate 8-bit quantization across Optics, Object Removal, D&B, portrait details, heal brush,
+/// dual tetrahedral LUTs (including ToneCurve & .cube 3D LUT), 3-channel spatial gain, vignette, Local Masks,
+/// and strip-based Detail pass (for genuine 16-bit TIFF/PNG export).
 #[allow(clippy::too_many_arguments)]
 pub fn render_photo_u16(
     rgb16: &[u16],
@@ -482,13 +553,53 @@ pub fn render_photo_u16(
     if w == 0 || h == 0 || rgb16.len() != w * h * 3 {
         return (rgb16.to_vec(), w, h);
     }
+
+    // -1. Lossless Orientation (rotate_90 / flip_h / flip_v) + True 16-bit Lens Optics
+    let (mut src_owned, w, h, faces_vec, lms_vec, depth_vec) =
+        if has_orientation_change(params) {
+            let (rot_rgb, nw, nh) =
+                apply_orientation_rgb(rgb16, w, h, params.rotate_90, params.flip_h, params.flip_v);
+            let rf = transform_faces(faces, w, h, params.rotate_90, params.flip_h, params.flip_v);
+            let rl = lms.map(|l| {
+                transform_landmarks(l, w, h, params.rotate_90, params.flip_h, params.flip_v)
+            });
+            let rd = depth.and_then(|d| {
+                if d.len() == w * h {
+                    Some(
+                        apply_orientation_scalar(
+                            d,
+                            w,
+                            h,
+                            params.rotate_90,
+                            params.flip_h,
+                            params.flip_v,
+                        )
+                        .0,
+                    )
+                } else {
+                    None
+                }
+            });
+            (Some(rot_rgb), nw, nh, Some(rf), rl, rd)
+        } else {
+            (None, w, h, None, None, None)
+        };
+    if has_lens_optics(params) {
+        let cur = src_owned.as_deref().unwrap_or(rgb16);
+        src_owned = Some(apply_lens_optics_u16(cur, w, h, params));
+    }
+    let src_rgb16 = src_owned.as_deref().unwrap_or(rgb16);
+    let faces = faces_vec.as_deref().unwrap_or(faces);
+    let lms = lms_vec.as_deref().or(lms);
+    let depth = depth_vec.as_deref().or(depth);
+
     let n = w * h;
     let inv65535 = 1.0 / 65535.0f32;
     let has_skin = !faces.is_empty() || !params.mask_strokes.is_empty();
     let has_sg = has_spatial_gain(params, depth.map(|d| d.len() == n).unwrap_or(false));
 
     let skin = if has_skin {
-        let rgb8_proxy: Vec<u8> = rgb16.iter().map(|&v| (v >> 8) as u8).collect();
+        let rgb8_proxy: Vec<u8> = src_rgb16.iter().map(|&v| (v >> 8) as u8).collect();
         let mut s = if !faces.is_empty() {
             skin_mask(&rgb8_proxy, w, h, faces)
         } else {
@@ -504,9 +615,9 @@ pub fn render_photo_u16(
 
     // 0. Native 16-bit Content-Aware Object Removal (Obiekt O)
     let clean16 = if !params.object_removals.is_empty() {
-        apply_object_removals_u16(rgb16, w, h, &params.object_removals)
+        apply_object_removals_u16(src_rgb16, w, h, &params.object_removals)
     } else {
-        rgb16.to_vec()
+        src_rgb16.to_vec()
     };
 
     // 1. Native 16-bit D&B v2 + Portrait Details + Healing Brush
@@ -615,6 +726,11 @@ pub fn render_photo_u16(
                 dst_row[x * 3 + 2] = (c[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
             }
         });
+
+    // 3.5 True 16-bit Local Adjustment Masks (`Maski L`)
+    if has_active_local_masks(&params.local_masks) {
+        out16 = apply_local_masks_u16(&out16, w, h, &params.local_masks);
+    }
 
     // 4. Native 16-bit strip-based Detail pass
     if params.denoise > 1e-4

@@ -95,7 +95,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
     // 2. Ustawienia — w tym podwójny silnik Hybrydowy CPU + GPU (zoptymalizowany pod Intel iGPU!)
     if app.show_settings_dialog {
         let mut open = app.show_settings_dialog;
-        egui::Window::new("Ustawienia — Retusz 1.1")
+        egui::Window::new("Ustawienia — Retusz 1.2")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -161,7 +161,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     .clicked()
                 {
                     let _ = app.settings.save();
-                    app.status = "Zapisano ustawienia Retusz 1.1".into();
+                    app.status = "Zapisano ustawienia Retusz 1.2".into();
                     app.show_settings_dialog = false;
                 }
             });
@@ -175,7 +175,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .default_width(370.0)
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new("Wybierz grupy parametrów do skopiowania lub wklejenia na inne zdjęcie (usuwanie obiektów i maski pozostają lokalne):")
@@ -183,12 +183,12 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         .color(TEXT_MUTED),
                 );
                 ui.add_space(6.0);
-                ui.checkbox(&mut app.copy_groups.tone_wb, "Światło, Kontrast i Balans bieli (Bradford)");
-                ui.checkbox(&mut app.copy_groups.color_hsl_grading, "Kolor HSL (8 kanałów) i Color Grading");
+                ui.checkbox(&mut app.copy_groups.tone_wb, "Światło, Krzywa tonalna i Balans bieli (Bradford)");
+                ui.checkbox(&mut app.copy_groups.color_hsl_grading, "Kolor HSL, Grading i profil .cube 3D LUT");
                 ui.checkbox(&mut app.copy_groups.portrait_3d, "Portret 3D (D&B, Plastyka, Skóra, Oczy)");
                 ui.checkbox(&mut app.copy_groups.detail, "Detal (Odszumianie, Ostrość, Ziarno 35 mm)");
                 ui.checkbox(&mut app.copy_groups.reference_cc, "Wzorzec i Kalibracja ColorChecker 24");
-                ui.checkbox(&mut app.copy_groups.crop, "Kadr i Prostowanie");
+                ui.checkbox(&mut app.copy_groups.crop, "Kadr, Obrót i Optyka obiektywu");
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
@@ -221,22 +221,24 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
     // 4. Pomoc i skróty klawiszowe (?)
     if app.show_help_dialog {
         let mut open = app.show_help_dialog;
-        egui::Window::new("Skróty klawiszowe — Retusz 1.1")
+        egui::Window::new("Skróty klawiszowe — Retusz 1.2")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(440.0)
             .show(ctx, |ui| {
                 for (k, desc) in [
                     ("G / D", "Przełącz Biblioteka (G) ↔ Edycja (D)"),
                     ("Spacja / \\", "Podgląd oryginału (przytrzymaj)"),
+                    ("F7", "Pokaż / ukryj lewy panel Presetów i Historii"),
+                    ("F6", "Pokaż / ukryj dolną karuzelę miniaturek"),
+                    ("L", "Maski lokalne (Gradient liniowy / Radialna)"),
                     ("O / Enter", "Usuwanie obiektów AI (zaznacz i zatwierdź Enter)"),
                     ("C / Q / K / W / M", "Kadr · Usuń skazę · Pędzel · Pipeta WB · Maska AI"),
                     ("Ctrl+Shift+C", "Kopiuj / Wklej wybrane grupy ustawień"),
                     ("J", "Włącz / wyłącz zebrę przepałów i cieni"),
                     ("P / X / U", "Flaga: Wybrane / Odrzucone / Brak"),
                     ("0–5", "Ocena gwiazdkowa zdjęcia"),
-                    ("F6", "Pokaż / ukryj dolną karuzelę miniaturek"),
                     ("F11 / Esc", "Pełny ekran bez ramek / wyjście"),
                     ("Ctrl+Z / Ctrl+Y", "Cofnij / Ponów (Historia zmian)"),
                     ("← / →", "Poprzednie / następne zdjęcie w serii"),

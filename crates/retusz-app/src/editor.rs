@@ -1,10 +1,12 @@
-//! Tryb `Edycja (D)` (`retusz-app` v1.1):
+//! Tryb `Edycja (D)` (`retusz-app` v1.2 — Studio Ciemniowe FOSS):
+//! - Collapsible Left `Presety i Historia` Panel (`F7`): 17+ categorized presets (`Ciepły złoty`,
+//!   `Filmowy miękki`, Analog 35 mm, Studio, Monochrom, User), live `Siła presetu (0–150%)`,
+//!   `.cube` 3D LUT import, `Migawki A/B`, and clickable `Historia zmian`
 //! - Live R/G/B/L Histogram + OKLCh Skóra 52° Vectorscope
-//! - Compact 23px single-row darkroom sliders with photographic colour gradient rails & 150 FPS interactive drag proxy
-//! - 1-column 5-section Accordion (`Podstawowe`, `Portret 3D`, `Kolor HSL`, `Detal`, `Wzorzec + ColorChecker 24`) with `• N` badges & 1-click `↺` reset
-//! - Local Tools Drawer (`Kadr C`, `Usuń skazę Q`, `✦ Obiekt O`, `Pędzel K`, `Pipeta W`, `Maska AI M`)
-//! - Fixed bottom Action Dock (`Kopiuj`, `Kopiuj…`, `Wklej`, `→ Seria`, `Zeruj`, `Czyste 0%`) + live Polish hint bar
-//! - Bottom viewport bar + real async-loaded thumbnail carousel (`F6`).
+//! - Interactive 4-channel `Krzywa tonalna` (`RGB / R / G / B`, Fritsch–Carlson monotone cubic spline)
+//! - Local Tools Drawer (`Kadr C`, `Usuń Q`, `✦ Obiekt O`, `◐ Maski L`, `Pędzel K`, `Pipeta W`, `Maska AI M`)
+//! - Collapsible Accordion (`Podstawowe`, `Krzywa tonalna`, `Portret 3D`, `Kolor HSL + .cube LUT`, `Optyka`, `Detal`, `Wzorzec + ColorChecker 24`)
+//! - Bottom viewport bar with EXIF strip + real async-loaded thumbnail carousel (`F6`).
 //! Author: Jack4B.
 
 use crate::state::{CanvasView, LocalTool, ObjectSelectKind, RetuszStudioApp};
@@ -14,8 +16,465 @@ use crate::theme::{
     TEXT_PRIMARY,
 };
 use eframe::egui;
+use retusz_core::curve::{curve_preset_points, eval_spline, sanitize_points};
 use retusz_core::inpaint::{InpaintMode, ObjectShape};
+use retusz_core::masks::MaskKind;
 use retusz_core::tone::HSL_CHANNELS;
+
+fn draw_left_presets_panel(app: &mut RetuszStudioApp, ctx: &egui::Context) {
+    if !app.show_left_panel || app.focus_mode {
+        return;
+    }
+    egui::SidePanel::left("left_presets_panel_v1_2")
+        .resizable(false)
+        .exact_width(236.0)
+        .frame(
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(20, 22, 27))
+                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .inner_margin(egui::Margin::symmetric(8.0, 8.0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Presety i Style")
+                        .strong()
+                        .size(13.2)
+                        .color(ACCENT_GOLD),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("◀")
+                        .on_hover_text("Ukryj panel presetów (F7)")
+                        .clicked()
+                    {
+                        app.show_left_panel = false;
+                    }
+                    if ui
+                        .small_button("+ Zapisz")
+                        .on_hover_text("Zapisz bieżące ustawienia jako własny preset")
+                        .clicked()
+                    {
+                        app.show_save_preset = !app.show_save_preset;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            // Live Preset Strength slider (`Siła presetu 0..150%`)
+            let mut amt = app.preset_amount;
+            let r = studio_slider_styled(
+                ui,
+                "Siła presetu",
+                &mut amt,
+                0.0..=1.5,
+                1.0,
+                SliderFmt::UnsignedPct,
+                RailStyle::Neutral,
+            );
+            if r.changed {
+                app.update_preset_amount(amt, r.dragging);
+            }
+            if r.committed {
+                app.record_history("Siła presetu");
+            }
+            ui.add_space(4.0);
+
+            // Quick `.cube` 3D LUT import button right in the Looks panel
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("◧ Wczytaj .cube LUT…")
+                    .on_hover_text("Importuj dowolny plik 3D LUT .cube (17³/33³/65³)")
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
+                        .pick_file()
+                    {
+                        app.import_cube_lut(&p);
+                    }
+                }
+                if app.params.cube_lut_path.is_some() && ui.small_button("✕ LUT").clicked() {
+                    app.clear_cube_lut();
+                }
+            });
+            ui.add_space(4.0);
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt("left_presets_scroll")
+                .show(ui, |ui| {
+                    let presets_snapshot = app.presets.clone();
+                    let categories = [
+                        ("Portret", true),
+                        ("Filmowe / 35 mm", true),
+                        ("Studyjne", false),
+                        ("Plener / Ślub", false),
+                        ("Monochrom", false),
+                        ("Własne", true),
+                    ];
+                    let mut to_apply = None;
+                    let mut to_delete: Option<String> = None;
+
+                    for (cat, def_open) in categories {
+                        let items: Vec<_> = presets_snapshot
+                            .iter()
+                            .filter(|pr| {
+                                if cat == "Własne" {
+                                    !pr.builtin
+                                } else {
+                                    pr.builtin && pr.category == cat
+                                }
+                            })
+                            .collect();
+                        if items.is_empty() && cat == "Własne" {
+                            continue;
+                        }
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(format!("{cat} ({})", items.len()))
+                                .strong()
+                                .size(11.8),
+                        )
+                        .default_open(def_open)
+                        .show(ui, |ui| {
+                            for pr in items {
+                                let selected = app.selected_preset == pr.name;
+                                ui.horizontal(|ui| {
+                                    let dot_col = match cat {
+                                        "Portret" => ACCENT_GOLD,
+                                        "Filmowe / 35 mm" => egui::Color32::from_rgb(232, 134, 92),
+                                        "Studyjne" => ACCENT_TEAL,
+                                        "Plener / Ślub" => egui::Color32::from_rgb(122, 204, 136),
+                                        "Monochrom" => egui::Color32::from_rgb(186, 192, 206),
+                                        _ => egui::Color32::from_rgb(196, 152, 240),
+                                    };
+                                    ui.label(egui::RichText::new("●").size(8.5).color(dot_col));
+                                    let lbl = if selected {
+                                        egui::RichText::new(&pr.name)
+                                            .strong()
+                                            .size(11.8)
+                                            .color(ACCENT_GOLD)
+                                    } else {
+                                        egui::RichText::new(&pr.name)
+                                            .size(11.8)
+                                            .color(TEXT_PRIMARY)
+                                    };
+                                    if ui
+                                        .add(egui::SelectableLabel::new(selected, lbl))
+                                        .clicked()
+                                    {
+                                        to_apply = Some(pr.clone());
+                                    }
+                                    if !pr.builtin {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("✕")
+                                                    .on_hover_text("Usuń własny preset")
+                                                    .clicked()
+                                                {
+                                                    to_delete = Some(pr.name.clone());
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    if let Some(pr) = to_apply {
+                        app.apply_preset(pr);
+                    }
+                    if let Some(nm) = to_delete {
+                        app.delete_user_preset(&nm);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+
+                    // ═══ Migawki A/B ═══
+                    egui::CollapsingHeader::new(format!("Migawki A/B ({})", app.snapshots.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.new_snapshot_name)
+                                        .desired_width(142.0)
+                                        .hint_text("Nazwa…"),
+                                );
+                                if ui.small_button("+").on_hover_text("Zapisz migawkę").clicked() {
+                                    let nm = std::mem::take(&mut app.new_snapshot_name);
+                                    app.add_snapshot(nm);
+                                }
+                            });
+                            let mut apply_idx = None;
+                            let mut del_idx = None;
+                            for (i, sn) in app.snapshots.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(false, &sn.name).clicked() {
+                                        apply_idx = Some(i);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("✕").clicked() {
+                                                del_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            if let Some(i) = apply_idx {
+                                app.apply_snapshot(i);
+                            }
+                            if let Some(i) = del_idx {
+                                app.delete_snapshot(i);
+                            }
+                        });
+
+                    // ═══ Klikalna Historia zmian ═══
+                    egui::CollapsingHeader::new(format!("Historia zmian ({})", app.history.len()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut jump_to = None;
+                            for (i, h) in app.history.iter().enumerate().rev().take(24) {
+                                let cur = i == app.history_pos;
+                                if ui
+                                    .selectable_label(cur, format!("{}. {}", i + 1, h.label))
+                                    .clicked()
+                                {
+                                    jump_to = Some(i);
+                                }
+                            }
+                            if let Some(j) = jump_to {
+                                app.jump_history(j);
+                            }
+                        });
+                });
+        });
+}
+
+fn draw_tone_curve_widget(
+    app: &mut RetuszStudioApp,
+    p: &mut retusz_core::params::Params,
+    ui: &mut egui::Ui,
+    any_changed: &mut bool,
+    any_dragging: &mut bool,
+    commit_label: &mut Option<&'static str>,
+) {
+    ui.horizontal(|ui| {
+        for (idx, lbl, col) in [
+            (0usize, "RGB", TEXT_PRIMARY),
+            (1, "R", egui::Color32::from_rgb(240, 102, 102)),
+            (2, "G", egui::Color32::from_rgb(104, 214, 132)),
+            (3, "B", egui::Color32::from_rgb(106, 166, 248)),
+        ] {
+            let active = app.curve_channel == idx;
+            let txt = if active {
+                egui::RichText::new(lbl).strong().color(col)
+            } else {
+                egui::RichText::new(lbl).color(TEXT_MUTED)
+            };
+            if ui.selectable_label(active, txt).clicked() {
+                app.curve_channel = idx;
+                app.curve_drag_idx = None;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Reset").clicked() {
+                p.curve.reset_channel(app.curve_channel);
+                *any_changed = true;
+                *commit_label = Some("Reset kanału krzywej");
+            }
+        });
+    });
+
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(324.0), 138.0),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, BG_CANVAS);
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, BORDER_SUBTLE));
+
+    // 4×4 subtle darkroom grid + diagonal identity guide
+    let grid_col = egui::Color32::from_rgb(38, 42, 52);
+    for k in 1..4 {
+        let f = k as f32 / 4.0;
+        let gx = rect.left() + f * rect.width();
+        let gy = rect.top() + f * rect.height();
+        painter.line_segment([egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())], egui::Stroke::new(0.8_f32, grid_col));
+        painter.line_segment([egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)], egui::Stroke::new(0.8_f32, grid_col));
+    }
+    painter.line_segment(
+        [egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.top())],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 62, 74)),
+    );
+
+    // Subtle live histogram behind the curve
+    let (h_bins, h_col, curve_col) = match app.curve_channel {
+        1 => (
+            &app.histo.r,
+            egui::Color32::from_rgba_unmultiplied(230, 82, 82, 55),
+            egui::Color32::from_rgb(245, 108, 108),
+        ),
+        2 => (
+            &app.histo.g,
+            egui::Color32::from_rgba_unmultiplied(92, 204, 120, 55),
+            egui::Color32::from_rgb(108, 224, 138),
+        ),
+        3 => (
+            &app.histo.b,
+            egui::Color32::from_rgba_unmultiplied(88, 148, 240, 55),
+            egui::Color32::from_rgb(112, 174, 252),
+        ),
+        _ => (
+            &app.histo.l,
+            egui::Color32::from_rgba_unmultiplied(195, 202, 218, 45),
+            egui::Color32::from_rgb(240, 242, 248),
+        ),
+    };
+    for i in (0..256).step_by(2) {
+        let x = rect.left() + i as f32 / 255.0 * rect.width();
+        let y_top = rect.bottom() - h_bins[i] * (rect.height() - 10.0);
+        painter.line_segment([egui::pos2(x, rect.bottom()), egui::pos2(x, y_top)], egui::Stroke::new(1.5_f32, h_col));
+    }
+
+    let to_scr = |pt: [f32; 2]| {
+        egui::pos2(
+            rect.left() + pt[0].clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - pt[1].clamp(0.0, 1.0) * rect.height(),
+        )
+    };
+    let to_norm = |pos: egui::Pos2| -> [f32; 2] {
+        [
+            ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+            ((rect.bottom() - pos.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+        ]
+    };
+
+    // Interactive control point manipulation
+    let pts = p.curve.channel_mut(app.curve_channel);
+    if pts.len() < 2 {
+        *pts = vec![[0.0, 0.0], [1.0, 1.0]];
+    }
+
+    // Right-click or double-click removes an interior control point
+    if (resp.secondary_clicked() || resp.double_clicked()) && pts.len() > 2 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some((best_i, dist)) = pts
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(pts.len().saturating_sub(2))
+                .map(|(i, pt)| (i, to_scr(*pt).distance(pos)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                if dist < 14.0 {
+                    pts.remove(best_i);
+                    app.curve_drag_idx = None;
+                    *any_changed = true;
+                    *commit_label = Some("Krzywa tonalna");
+                }
+            }
+        }
+    } else if resp.drag_started() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nearest = pts
+                .iter()
+                .enumerate()
+                .map(|(i, pt)| (i, to_scr(*pt).distance(pos)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, d)) = nearest {
+                if d < 13.0 {
+                    app.curve_drag_idx = Some(i);
+                } else if pts.len() < 12 {
+                    let np = to_norm(pos);
+                    pts.push(np);
+                    *pts = sanitize_points(pts);
+                    let new_i = pts
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| (a.1[0] - np[0]).abs().total_cmp(&(b.1[0] - np[0]).abs()))
+                        .map(|(idx, _)| idx);
+                    app.curve_drag_idx = new_i;
+                    *any_changed = true;
+                    if resp.clicked() {
+                        *commit_label = Some("Krzywa tonalna");
+                    }
+                }
+            }
+        }
+    }
+
+    if resp.dragged() {
+        if let (Some(di), Some(pos)) = (app.curve_drag_idx, resp.interact_pointer_pos()) {
+            if di < pts.len() {
+                let np = to_norm(pos);
+                let last = pts.len() - 1;
+                if di == 0 {
+                    pts[0] = [0.0, np[1]];
+                } else if di == last {
+                    pts[last] = [1.0, np[1]];
+                } else {
+                    let lo_x = pts[di - 1][0] + 0.025;
+                    let hi_x = pts[di + 1][0] - 0.025;
+                    pts[di] = [np[0].clamp(lo_x, hi_x.max(lo_x)), np[1]];
+                }
+                *any_changed = true;
+                *any_dragging = true;
+            }
+        }
+    }
+    if resp.drag_stopped() && app.curve_drag_idx.is_some() {
+        app.curve_drag_idx = None;
+        *any_changed = true;
+        *commit_label = Some("Krzywa tonalna");
+    }
+
+    // Draw smooth Fritsch–Carlson monotone curve polyline
+    let mut poly = Vec::with_capacity(65);
+    for k in 0..=64 {
+        let x = k as f32 / 64.0;
+        let y = eval_spline(pts, x);
+        poly.push(to_scr([x, y]));
+    }
+    painter.add(egui::Shape::line(poly, egui::Stroke::new(2.1_f32, curve_col)));
+
+    // Draw control point handles
+    for (i, pt) in pts.iter().enumerate() {
+        let sp = to_scr(*pt);
+        let active_pt = app.curve_drag_idx == Some(i);
+        painter.circle_filled(sp, if active_pt { 5.2 } else { 4.2 }, if active_pt { ACCENT_GOLD } else { curve_col });
+        painter.circle_stroke(sp, if active_pt { 5.2 } else { 4.2 }, egui::Stroke::new(1.3_f32, BG_CANVAS));
+    }
+
+    // Quick curve preset pills
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (id, lbl) in [
+            ("liniowa", "Liniowa"),
+            ("lekkie_s", "Lekkie S"),
+            ("sredni_kontrast", "Średni"),
+            ("matowy", "Matowy"),
+            ("mocne_s", "Mocne S"),
+        ] {
+            if ui.small_button(lbl).clicked() {
+                *p.curve.channel_mut(app.curve_channel) = curve_preset_points(id);
+                *any_changed = true;
+                *commit_label = Some("Krzywa tonalna (preset)");
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new("Kliknij aby dodać punkt · przeciągnij · PPM/dwuklik usuwa punkt.")
+            .size(10.2)
+            .color(TEXT_MUTED),
+    );
+}
 
 fn draw_histogram_and_vectorscope(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -72,23 +531,30 @@ fn draw_histogram_and_vectorscope(app: &mut RetuszStudioApp, ui: &mut egui::Ui) 
 }
 
 fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
+    let mask_lbl = if app.params.local_masks.is_empty() {
+        "◐ Maski L".to_string()
+    } else {
+        format!("◐ Maski ({})", app.params.local_masks.len())
+    };
     egui::Grid::new("local_tools_grid").num_columns(3).spacing([5.0, 4.0]).show(ui, |ui| {
         for (idx, (tool, lbl)) in [
-            (LocalTool::Crop, "Kadr C"),
-            (LocalTool::Heal, "Usuń skazę Q"),
-            (LocalTool::ObjectRemove, "✦ Obiekt O"),
-            (LocalTool::Brush, "Pędzel K"),
-            (LocalTool::WbDrop, "Pipeta W"),
-            (LocalTool::MaskAi, "Maska AI M"),
+            (LocalTool::Crop, "Kadr C".to_string()),
+            (LocalTool::Heal, "Usuń skazę Q".to_string()),
+            (LocalTool::ObjectRemove, "✦ Obiekt O".to_string()),
+            (LocalTool::LocalMasks, mask_lbl),
+            (LocalTool::Brush, "Pędzel K".to_string()),
+            (LocalTool::WbDrop, "Pipeta W".to_string()),
+            (LocalTool::MaskAi, "Maska AI M".to_string()),
+            (LocalTool::ColorChecker, "Karta CC24".to_string()),
         ]
         .iter()
         .enumerate()
         {
             let active = app.active_tool == *tool;
-            let txt = if *tool == LocalTool::ObjectRemove && active {
-                egui::RichText::new(*lbl).strong().size(11.6).color(ACCENT_GOLD)
+            let txt = if (*tool == LocalTool::ObjectRemove || *tool == LocalTool::LocalMasks) && active {
+                egui::RichText::new(lbl).strong().size(11.3).color(ACCENT_GOLD)
             } else {
-                egui::RichText::new(*lbl).size(11.6)
+                egui::RichText::new(lbl).size(11.3)
             };
             if ui.add_sized([104.0, 23.0], egui::SelectableLabel::new(active, txt)).clicked() {
                 app.active_tool = if active { LocalTool::None } else { *tool };
@@ -99,6 +565,15 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
                 ui.end_row();
             }
         }
+        // 9th balanced slot: 1-click lossless 90° CW rotation
+        if ui
+            .add_sized([104.0, 23.0], egui::Button::new(egui::RichText::new("↻ Obróć 90°").size(11.3)))
+            .on_hover_text("Bezstratny obrót zdjęcia o 90° w prawo")
+            .clicked()
+        {
+            app.rotate_photo_90(1);
+        }
+        ui.end_row();
     });
 
     match app.active_tool {
@@ -246,6 +721,128 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
                 }
             });
         }
+        LocalTool::LocalMasks => {
+            egui::Frame::none()
+                .fill(BG_CARD)
+                .stroke(egui::Stroke::new(1.0_f32, ACCENT_GOLD))
+                .rounding(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.strong("Maski lokalne (Gradient liniowy / Radialna)");
+                    ui.label(
+                        egui::RichText::new("Przeciągaj złote uchwyty na zdjęciu, aby ustawić zasięg maski.")
+                            .size(10.6)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("+ Gradient liniowy").clicked() {
+                            app.add_local_mask_linear();
+                        }
+                        if ui.small_button("+ Radialna").clicked() {
+                            app.add_local_mask_radial();
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut app.show_local_mask_overlay, "Pokaż maskę (rubin)")
+                        .changed()
+                    {
+                        app.dirty = true;
+                    }
+                    if !app.params.local_masks.is_empty() {
+                        ui.separator();
+                        let mut del_i = None;
+                        let mut toggled = false;
+                        for (i, m) in app.params.local_masks.iter_mut().enumerate() {
+                            let sel = app.selected_mask_idx == Some(i);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut m.enabled, "").changed() {
+                                    toggled = true;
+                                }
+                                let icon = match m.shape {
+                                    MaskKind::Linear { .. } => "◧",
+                                    MaskKind::Radial { .. } => "◎",
+                                };
+                                let txt = if sel {
+                                    egui::RichText::new(format!("{icon} {}", m.name))
+                                        .strong()
+                                        .color(ACCENT_GOLD)
+                                } else {
+                                    egui::RichText::new(format!("{icon} {}", m.name))
+                                };
+                                if ui.selectable_label(sel, txt).clicked() {
+                                    app.selected_mask_idx = Some(i);
+                                    app.dirty = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        del_i = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                        if toggled {
+                            app.record_history("Przełącz maskę lokalną");
+                            app.dirty = true;
+                        }
+                        if let Some(i) = del_i {
+                            app.delete_local_mask(i);
+                        }
+
+                        if let Some(si) = app.selected_mask_idx {
+                            if let Some(m) = app.params.local_masks.get_mut(si) {
+                                ui.separator();
+                                let mut m_changed = false;
+                                let mut m_dragging = false;
+                                let mut m_commit = false;
+                                if let MaskKind::Radial {
+                                    ref mut feather,
+                                    ref mut invert,
+                                    ..
+                                } = m.shape
+                                {
+                                    if ui.checkbox(invert, "Odwróć maskę (na zewnątrz)").changed() {
+                                        m_changed = true;
+                                        m_commit = true;
+                                    }
+                                    let rf = studio_slider_styled(
+                                        ui,
+                                        "Wtapianie",
+                                        feather,
+                                        0.05..=1.0,
+                                        0.55,
+                                        SliderFmt::UnsignedPct,
+                                        RailStyle::Neutral,
+                                    );
+                                    m_changed |= rf.changed;
+                                    m_dragging |= rf.dragging;
+                                    m_commit |= rf.committed;
+                                }
+                                for (lbl, val, rng, fmt, rail) in [
+                                    ("Ekspozycja", &mut m.exposure, -2.0..=2.0, SliderFmt::Ev, RailStyle::Neutral),
+                                    ("Kontrast", &mut m.contrast, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Neutral),
+                                    ("Światła", &mut m.highlights, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Neutral),
+                                    ("Cienie", &mut m.shadows, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Neutral),
+                                    ("Temperatura", &mut m.temp, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Temperature),
+                                    ("Odcień", &mut m.tint, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Tint),
+                                    ("Nasycenie", &mut m.saturation, -1.0..=1.0, SliderFmt::SignedPct, RailStyle::Vibrance),
+                                ] {
+                                    let r = studio_slider_styled(ui, lbl, val, rng, 0.0, fmt, rail);
+                                    m_changed |= r.changed;
+                                    m_dragging |= r.dragging;
+                                    m_commit |= r.committed;
+                                }
+                                if m_changed {
+                                    app.mark_slider_drag(m_dragging);
+                                }
+                                if m_commit {
+                                    app.record_history("Edycja maski lokalnej");
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         LocalTool::ColorChecker => {
             egui::Frame::none().fill(BG_CARD).stroke(egui::Stroke::new(1.0_f32, ACCENT_GOLD)).rounding(6.0).inner_margin(7.0).show(ui, |ui| {
                 ui.label(
@@ -265,6 +862,9 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
 }
 
 pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
+    // ═══ LEFT COLLAPSIBLE PRESETS & HISTORY PANEL (`F7`) ═══
+    draw_left_presets_panel(app, ctx);
+
     // ═══ BOTTOM FILMSTRIP CAROUSEL (`F6`) with REAL ASYNC THUMBNAIL PREVIEWS ═══
     if app.show_filmstrip && !app.focus_mode && !app.photos.is_empty() {
         let photo_list = app.photos.clone();
@@ -468,6 +1068,30 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     }
                     ui.add_space(4.0);
 
+                    // ═══ SEKCJA 1B: Krzywa tonalna (RGB / R / G / B) ═══
+                    let mut curve_changed = false;
+                    let mut curve_dragging = false;
+                    let mut curve_commit: Option<&'static str> = None;
+                    let mut open_curve = app.open_sections.contains("Krzywa tonalna");
+                    if accordion_header_ex(ui, "Krzywa tonalna", app.section_active_count("Krzywa tonalna"), &mut open_curve, None) {
+                        reset_sec = Some("Krzywa tonalna");
+                    }
+                    if open_curve {
+                        app.open_sections.insert("Krzywa tonalna".into());
+                        ui.add_space(3.0);
+                        draw_tone_curve_widget(
+                            app,
+                            &mut p,
+                            ui,
+                            &mut curve_changed,
+                            &mut curve_dragging,
+                            &mut curve_commit,
+                        );
+                    } else {
+                        app.open_sections.remove("Krzywa tonalna");
+                    }
+                    ui.add_space(4.0);
+
                     // ═══ SEKCJA 2: Portret 3D ═══
                     let mut open2 = app.open_sections.contains("Portret 3D");
                     if accordion_header_ex(ui, "Portret 3D", app.section_active_count("Portret 3D"), &mut open2, None) {
@@ -495,7 +1119,7 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     }
                     ui.add_space(4.0);
 
-                    // ═══ SEKCJA 3: Kolor HSL & Grading ═══
+                    // ═══ SEKCJA 3: Kolor HSL, Grading & .cube 3D LUT ═══
                     let mut open3 = app.open_sections.contains("Kolor HSL");
                     if accordion_header_ex(ui, "Kolor HSL", app.section_active_count("Kolor HSL"), &mut open3, None) {
                         reset_sec = Some("Kolor HSL");
@@ -524,8 +1148,73 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         run_sl(ui, "Zieleń (Plener)", "Kontrola zieleni liści i trawy bez wpływu na skórę.", &mut p.hsl_green, -1.0..=1.0, 0.0, SliderFmt::SignedPct, RailStyle::Neutral);
                         run_sl(ui, "Błękit (Niebo)", "Kontrola błękitu nieba i chłodnych cieni na koszulach.", &mut p.hsl_blue, -1.0..=1.0, 0.0, SliderFmt::SignedPct, RailStyle::Neutral);
                         run_sl(ui, "Pełne barwy", "Bogactwo kolorów z zachowaniem przestrzeni gamutu.", &mut p.wide, 0.0..=1.0, 0.0, SliderFmt::UnsignedPct, RailStyle::Vibrance);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.small_button("◧ Wczytaj .cube 3D LUT…").clicked() {
+                                if let Some(lp) = rfd::FileDialog::new()
+                                    .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
+                                    .pick_file()
+                                {
+                                    app.import_cube_lut(&lp);
+                                    p = app.params.clone();
+                                }
+                            }
+                            if p.cube_lut_path.is_some() && ui.small_button("Wyłącz").clicked() {
+                                app.clear_cube_lut();
+                                p = app.params.clone();
+                            }
+                        });
+                        if let Some(ref lp) = p.cube_lut_path {
+                            let fname = std::path::Path::new(lp)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(lp);
+                            ui.label(
+                                egui::RichText::new(format!("LUT 3D: {fname}"))
+                                    .size(11.0)
+                                    .color(ACCENT_TEAL),
+                            );
+                            run_sl(ui, "Siła LUT 3D", "Stopień mieszania wczytanego profilu 3D LUT .cube.", &mut p.cube_lut_strength, 0.0..=1.0, 1.0, SliderFmt::UnsignedPct, RailStyle::Neutral);
+                        }
                     } else {
                         app.open_sections.remove("Kolor HSL");
+                    }
+                    ui.add_space(4.0);
+
+                    // ═══ SEKCJA 3B: Optyka i Transformacje Obiektywu ═══
+                    let mut open_opt = app.open_sections.contains("Optyka");
+                    if accordion_header_ex(ui, "Optyka", app.section_active_count("Optyka"), &mut open_opt, None) {
+                        reset_sec = Some("Optyka");
+                    }
+                    if open_opt {
+                        app.open_sections.insert("Optyka".into());
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if ui.small_button("↺ 90°").on_hover_text("Obrót bezstratny 90° w lewo").clicked() {
+                                app.rotate_photo_90(-1);
+                                p = app.params.clone();
+                            }
+                            if ui.small_button("↻ 90°").on_hover_text("Obrót bezstratny 90° w prawo").clicked() {
+                                app.rotate_photo_90(1);
+                                p = app.params.clone();
+                            }
+                            if ui.selectable_label(p.flip_h, "⇄ Odbij poz.").clicked() {
+                                app.toggle_flip_h();
+                                p = app.params.clone();
+                            }
+                            if ui.selectable_label(p.flip_v, "⇅ Odbij pion.").clicked() {
+                                app.toggle_flip_v();
+                                p = app.params.clone();
+                            }
+                        });
+                        ui.add_space(2.0);
+                        run_sl(ui, "Dystorsja", "Korekcja zniekształceń beczkowych / poduszkowych (Brown–Conrady).", &mut p.lens_distortion, -0.5..=0.5, 0.0, SliderFmt::SignedPct, RailStyle::Neutral);
+                        run_sl(ui, "Aberracja R", "Korekcja bocznej aberracji chromatycznej (kanał czerwony).", &mut p.lens_ca_red, -1.0..=1.0, 0.0, SliderFmt::SignedPct, RailStyle::Neutral);
+                        run_sl(ui, "Aberracja B", "Korekcja bocznej aberracji chromatycznej (kanał niebieski).", &mut p.lens_ca_blue, -1.0..=1.0, 0.0, SliderFmt::SignedPct, RailStyle::Neutral);
+                        run_sl(ui, "Usuń obwódki", "Redukcja fioletowych i zielonych obwódek na kontrastowych krawędziach.", &mut p.lens_defringe, 0.0..=1.0, 0.0, SliderFmt::UnsignedPct, RailStyle::Neutral);
+                    } else {
+                        app.open_sections.remove("Optyka");
                     }
                     ui.add_space(4.0);
 
@@ -613,6 +1302,12 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         app.open_sections.remove("Wzorzec");
                     }
 
+                    drop(run_sl);
+                    any_changed |= curve_changed;
+                    any_dragging |= curve_dragging;
+                    if commit_label.is_none() {
+                        commit_label = curve_commit;
+                    }
                     if let Some(h) = new_hint {
                         app.hovered_hint = h.to_string();
                     }
@@ -625,63 +1320,53 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     if let Some(lbl) = commit_label {
                         app.record_history(lbl);
                     }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-
-                    // ═══ Migawki A/B ═══
-                    egui::CollapsingHeader::new(format!("Migawki A/B ({})", app.snapshots.len()))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut app.new_snapshot_name).desired_width(210.0).hint_text("Nazwa migawki…"));
-                                if ui.small_button("+ Zapisz").clicked() {
-                                    let nm = std::mem::take(&mut app.new_snapshot_name);
-                                    app.add_snapshot(nm);
-                                }
-                            });
-                            let mut apply_idx = None;
-                            let mut del_idx = None;
-                            for (i, sn) in app.snapshots.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(false, &sn.name).clicked() {
-                                        apply_idx = Some(i);
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
-                                            del_idx = Some(i);
-                                        }
-                                    });
-                                });
-                            }
-                            if let Some(i) = apply_idx { app.apply_snapshot(i); }
-                            if let Some(i) = del_idx { app.delete_snapshot(i); }
-                        });
-
-                    // ═══ Klikalna Historia zmian ═══
-                    egui::CollapsingHeader::new(format!("Historia zmian ({})", app.history.len()))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let mut jump_to = None;
-                            for (i, h) in app.history.iter().enumerate().rev() {
-                                let cur = i == app.history_pos;
-                                if ui.selectable_label(cur, format!("{}. {}", i + 1, h.label)).clicked() {
-                                    jump_to = Some(i);
-                                }
-                            }
-                            if let Some(j) = jump_to {
-                                app.jump_history(j);
-                            }
-                        });
                 });
             });
     }
 
-    // ═══ CENTRAL STUDIO VIEWPORT + CLEAN BOTTOM CONTROL BAR ═══
+    // ═══ CENTRAL STUDIO VIEWPORT + SLIM TOP EXIF BAR + CLEAN BOTTOM CONTROL BAR ═══
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(6.0))
         .show(ctx, |ui| {
-            // Bottom Viewport Control Bar (directly above filmstrip — matching Python v0.9.3!)
+            // Slim top canvas metadata strip (Filename · Camera/Lens · EXIF shooting summary)
+            if let Some(cur) = app.photos.get(app.idx) {
+                let nm = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                egui::TopBottomPanel::top("viewport_exif_strip")
+                    .exact_height(22.0)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(18, 20, 25))
+                            .inner_margin(egui::Margin::symmetric(8.0, 2.0)),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}/{} · {nm}", app.idx + 1, app.photos.len()))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if let Some(ref src) = app.src {
+                                if !src.exif_camera.is_empty() {
+                                    ui.label(egui::RichText::new("·").color(TEXT_MUTED));
+                                    ui.label(egui::RichText::new(&src.exif_camera).size(10.8).color(TEXT_MUTED));
+                                }
+                                if !src.exif_shooting.is_empty() {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&src.exif_shooting)
+                                                .monospace()
+                                                .size(10.8)
+                                                .color(ACCENT_GOLD),
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                    });
+            }
+
+            // Bottom Viewport Control Bar (spacious, collision-free even with Left & Right panels open!)
             egui::TopBottomPanel::bottom("viewport_control_bar")
                 .exact_height(32.0)
                 .frame(
@@ -693,8 +1378,11 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                 )
                 .show_inside(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if ui.selectable_label(app.show_filmstrip, "▤ Karuzela").on_hover_text("Pokaż / ukryj pasek miniaturek (F6)").clicked() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui.selectable_label(app.show_left_panel, "◫").on_hover_text("Pokaż / ukryj panel presetów i historii (F7)").clicked() {
+                            app.show_left_panel = !app.show_left_panel;
+                        }
+                        if ui.selectable_label(app.show_filmstrip, "▤").on_hover_text("Pokaż / ukryj pasek miniaturek (F6)").clicked() {
                             app.show_filmstrip = !app.show_filmstrip;
                         }
                         if ui.add_enabled(app.idx > 0, egui::Button::new("◀").small()).clicked() {
@@ -707,9 +1395,9 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         for (cv, lbl) in [
                             (CanvasView::Wynik, "Wynik"),
                             (CanvasView::Przed, "Przed"),
-                            (CanvasView::PrzedPo, "Przed | Po"),
+                            (CanvasView::PrzedPo, "Przed|Po"),
                             (CanvasView::Podzial, "Podział"),
-                            (CanvasView::ZWzorcem, "Z wzorcem"),
+                            (CanvasView::ZWzorcem, "Wzorzec"),
                         ] {
                             if ui.selectable_label(app.canvas_view == cv, lbl).clicked() {
                                 app.canvas_view = cv;
@@ -717,15 +1405,6 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         }
                         if app.canvas_view == CanvasView::Podzial {
                             ui.add(egui::Slider::new(&mut app.split_pos, 0.05..=0.95).show_value(false));
-                        }
-                        if let Some(cur) = app.photos.get(app.idx) {
-                            let nm = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(format!("{}/{} · {nm}", app.idx + 1, app.photos.len()))
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
-                            );
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -893,12 +1572,146 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                             }
                         }
 
+                        // ── Interactive Local Adjustment Masks Overlay (`Maski L`) ──
+                        if app.active_tool == LocalTool::LocalMasks {
+                            if let Some(mask) = app
+                                .selected_mask_idx
+                                .and_then(|i| app.params.local_masks.get(i))
+                            {
+                                match mask.shape {
+                                    MaskKind::Linear { x0, y0, x1, y1 } => {
+                                        let p0 = to_screen(x0, y0);
+                                        let p1 = to_screen(x1, y1);
+                                        let dir = p1 - p0;
+                                        let perp = egui::vec2(-dir.y, dir.x).normalized() * 68.0;
+                                        painter.line_segment([p0 - perp, p0 + perp], egui::Stroke::new(1.5_f32, ACCENT_GOLD));
+                                        painter.line_segment([p1 - perp, p1 + perp], egui::Stroke::new(1.5_f32, ACCENT_TEAL));
+                                        painter.line_segment([p0, p1], egui::Stroke::new(1.8_f32, egui::Color32::from_rgba_unmultiplied(240, 242, 248, 200)));
+                                        painter.circle_filled(p0, 6.5, ACCENT_GOLD);
+                                        painter.circle_stroke(p0, 6.5, egui::Stroke::new(1.6_f32, BG_CANVAS));
+                                        painter.circle_filled(p1, 5.5, ACCENT_TEAL);
+                                        painter.circle_stroke(p1, 5.5, egui::Stroke::new(1.6_f32, BG_CANVAS));
+                                    }
+                                    MaskKind::Radial { cx, cy, rx, ry, feather, .. } => {
+                                        let pc = to_screen(cx, cy);
+                                        let mut outer_pts = Vec::with_capacity(49);
+                                        let mut inner_pts = Vec::with_capacity(49);
+                                        let inner_scale = (1.0 - feather.clamp(0.05, 1.0)).max(0.05);
+                                        for k in 0..=48 {
+                                            let a = (k as f32 / 48.0) * std::f32::consts::TAU;
+                                            let (ca, sa) = (a.cos(), a.sin());
+                                            outer_pts.push(to_screen(cx + rx * ca, cy + ry * sa));
+                                            inner_pts.push(to_screen(
+                                                cx + rx * inner_scale * ca,
+                                                cy + ry * inner_scale * sa,
+                                            ));
+                                        }
+                                        painter.add(egui::Shape::line(outer_pts, egui::Stroke::new(1.8_f32, ACCENT_GOLD)));
+                                        painter.add(egui::Shape::line(
+                                            inner_pts,
+                                            egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(74, 200, 186, 175)),
+                                        ));
+                                        let rim = to_screen(cx + rx, cy);
+                                        let bot = to_screen(cx, cy + ry);
+                                        painter.circle_filled(pc, 6.5, ACCENT_GOLD);
+                                        painter.circle_stroke(pc, 6.5, egui::Stroke::new(1.6_f32, BG_CANVAS));
+                                        painter.circle_filled(rim, 5.5, ACCENT_TEAL);
+                                        painter.circle_stroke(rim, 5.5, egui::Stroke::new(1.6_f32, BG_CANVAS));
+                                        painter.circle_filled(bot, 5.5, ACCENT_TEAL);
+                                        painter.circle_stroke(bot, 5.5, egui::Stroke::new(1.6_f32, BG_CANVAS));
+                                    }
+                                }
+                            }
+                        }
+
                         // Mouse gestures
                         let scroll = ui.input(|i| i.raw_scroll_delta.y);
                         if resp.hovered() && scroll.abs() > 0.1 {
                             app.zoom = (app.zoom * (1.0 + scroll * 0.0015)).clamp(0.4, 6.0);
                         }
-                        if app.active_tool == LocalTool::WbDrop && resp.clicked() {
+                        if app.active_tool == LocalTool::LocalMasks {
+                            if let Some(si) = app.selected_mask_idx {
+                                if si < app.params.local_masks.len() {
+                                    if resp.drag_started() {
+                                        if let Some(pos) = resp.interact_pointer_pos() {
+                                            let shape = app.params.local_masks[si].shape.clone();
+                                            app.mask_drag_handle = match shape {
+                                                MaskKind::Linear { x0, y0, x1, y1 } => {
+                                                    let d0 = to_screen(x0, y0).distance(pos);
+                                                    let d1 = to_screen(x1, y1).distance(pos);
+                                                    if d0 <= d1 && d0 < 28.0 {
+                                                        Some(0)
+                                                    } else if d1 < 28.0 {
+                                                        Some(1)
+                                                    } else if img_rect.contains(pos) {
+                                                        Some(2) // drag whole new gradient
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                MaskKind::Radial { cx, cy, rx, ry, .. } => {
+                                                    let dc = to_screen(cx, cy).distance(pos);
+                                                    let dr = to_screen(cx + rx, cy).distance(pos);
+                                                    let db = to_screen(cx, cy + ry).distance(pos);
+                                                    if dr < 24.0 {
+                                                        Some(1)
+                                                    } else if db < 24.0 {
+                                                        Some(2)
+                                                    } else if dc < 36.0 || img_rect.contains(pos) {
+                                                        Some(0)
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            };
+                                            if app.mask_drag_handle == Some(2) {
+                                                if let MaskKind::Linear { ref mut x0, ref mut y0, ref mut x1, ref mut y1 } =
+                                                    app.params.local_masks[si].shape
+                                                {
+                                                    let np = to_norm(pos);
+                                                    *x0 = np[0];
+                                                    *y0 = np[1];
+                                                    *x1 = np[0];
+                                                    *y1 = np[1];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if resp.dragged() {
+                                        if let (Some(h), Some(pos)) = (app.mask_drag_handle, resp.interact_pointer_pos()) {
+                                            let np = to_norm(pos);
+                                            match &mut app.params.local_masks[si].shape {
+                                                MaskKind::Linear { x0, y0, x1, y1 } => {
+                                                    if h == 0 {
+                                                        *x0 = np[0];
+                                                        *y0 = np[1];
+                                                    } else {
+                                                        *x1 = np[0];
+                                                        *y1 = np[1];
+                                                    }
+                                                }
+                                                MaskKind::Radial { cx, cy, rx, ry, .. } => {
+                                                    if h == 0 {
+                                                        *cx = np[0];
+                                                        *cy = np[1];
+                                                    } else if h == 1 {
+                                                        *rx = (np[0] - *cx).abs().clamp(0.03, 1.0);
+                                                    } else {
+                                                        *ry = (np[1] - *cy).abs().clamp(0.03, 1.0);
+                                                    }
+                                                }
+                                            }
+                                            app.mark_slider_drag(true);
+                                        }
+                                    }
+                                    if resp.drag_stopped() && app.mask_drag_handle.is_some() {
+                                        app.mask_drag_handle = None;
+                                        app.mark_slider_drag(false);
+                                        app.record_history("Pozycja maski lokalnej");
+                                    }
+                                }
+                            }
+                        } else if app.active_tool == LocalTool::WbDrop && resp.clicked() {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 if img_rect.contains(pos) {
                                     let [nx, ny] = to_norm(pos);

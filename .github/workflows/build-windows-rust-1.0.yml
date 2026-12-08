@@ -46,26 +46,26 @@ jobs:
           if (!(Test-Path smoke_out\test_retusz.tif)) { throw "native CLI 16-bit TIFF smoke failed" }
           .\dist\Retusz-Rust-1.0\Retusz.exe transfer smoke_in\test.png smoke_in\test.png --out smoke_tr
           if (!(Test-Path smoke_tr\test_grading-ai.jpg)) { throw "native BGU transfer smoke failed" }
-      - name: Build Windows Installer (Inno Setup -> Retusz-1.1.0-Setup-x64.exe)
+      - name: Build Windows Installer (Inno Setup -> Retusz-1.2.0-Setup-x64.exe)
         shell: pwsh
         run: |
           iscc installer\retusz-rust-1.0.iss
-          if (!(Test-Path dist\Retusz-1.1.0-Setup-x64.exe)) { throw "Inno Setup: brak instalatora Retusz-1.1.0-Setup-x64.exe" }
-          Copy-Item dist\Retusz-1.1.0-Setup-x64.exe Retusz-1.1.0-Setup-x64.exe
+          if (!(Test-Path dist\Retusz-1.2.0-Setup-x64.exe)) { throw "Inno Setup: brak instalatora Retusz-1.2.0-Setup-x64.exe" }
+          Copy-Item dist\Retusz-1.2.0-Setup-x64.exe Retusz-1.2.0-Setup-x64.exe
       - name: Zip portable native package
         shell: pwsh
-        run: Compress-Archive -Path dist\Retusz-Rust-1.0\* -DestinationPath Retusz-1.1.0-windows-x64.zip
+        run: Compress-Archive -Path dist\Retusz-Rust-1.0\* -DestinationPath Retusz-1.2.0-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: Retusz-1.1.0-Native-Rust-windows-x64
+          name: Retusz-1.2.0-Native-Rust-windows-x64
           path: |
-            Retusz-1.1.0-Setup-x64.exe
-            Retusz-1.1.0-windows-x64.zip
+            Retusz-1.2.0-Setup-x64.exe
+            Retusz-1.2.0-windows-x64.zip
       - name: Publish GitHub Release (tag v1.* only)
         if: startsWith(github.ref, 'refs/tags/v1.')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" Retusz-1.1.0-Setup-x64.exe Retusz-1.1.0-windows-x64.zip --latest --title "Retusz ${{ github.ref_name }} (Native Rust · Hybryda CPU+GPU · Usuwanie Obiektów AI)" --notes "Retusz v1.1.0 (natywny Rust, zero Pythona): podwójny silnik Hybrydowy CPU (Rayon SIMD) + GPU (ekran) zoptymalizowany pod Intel iGPU (3-poziomowy cache + proxy 768px/17^3 podczas przesuwania suwaków ~3-6 ms), nowe narzędzie Usuwanie obiektów AI (Obiekt O: Pędzel/Lasso/Prostokąt + wieloskalowy PatchMatch i bezszwowe klonowanie gradientów Poissona w 8/16-bit), 100% zgodność ze starą bazą i wzorcami (settings.json, retusz-seria.json, indywidualne wzorce *.retusz.json, Pula Wzorców AI), przeprojektowane menu i jednowierszowe suwaki z kolorowymi torami, prawdziwe asynchroniczne miniaturki w dolnej karuzeli Edycji (F6), ColorChecker 24 w GUI, Kadrowanie z trójpodziałem oraz selektywne Kopiuj wybrane (Ctrl+Shift+C)."
+          gh release create "${{ github.ref_name }}" Retusz-1.2.0-Setup-x64.exe Retusz-1.2.0-windows-x64.zip --latest --title "Retusz ${{ github.ref_name }} (Studio Ciemniowe FOSS · Presety & .cube LUT · Krzywa RGB · Maski L · Optyka)" --notes "Retusz v1.2.0 (natywny Rust, zero Pythona, licencja MIT): przywrócone i rozbudowane Presety i Style w dedykowanym lewym panelu (F7) — 17 gotowych stylów w 5 kategoriach (m.in. Ciepły złoty, Filmowy miękki, Analog Ciepły 400, Analog Pastel 400H, Kinowy Teal & Orange, Vintage Matowy, Plener Ślubny, Złota Godzina, B&W Srebrny 400) z płynnym suwakiem Siła presetu (0–150%), pełną ochroną masek/obiektów/kadru oraz natywnym importem plików 3D LUT (.cube); interaktywna 4-kanałowa Krzywa tonalna RGB/R/G/B (monotoniczny splajn Fritscha–Carlsona składany bezpośrednio w LUT 3D bez narzutu czasu); Lokalne Maski Gradientowe i Radialne (Maski L) z niezależnymi suwakami i podglądem rubinowym (parytet 8-bit/16-bit); sekcja Optyka (dystorsja Brown–Conrady, aberracja R/B, usuwanie obwódek, bezstratny obrót 90° i odbicie lustrzane); oraz pełny odczyt metadanych EXIF (ogniskowa, przysłona, czas migawki, ISO, obiektyw) przy zachowaniu pełnej szybkości Hybrydy CPU+GPU na Intel iGPU."
 

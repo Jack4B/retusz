@@ -264,6 +264,38 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     }
                 });
 
+                if let Some(ref src) = app.src {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.strong("Metadane EXIF");
+                    ui.label(
+                        egui::RichText::new(format!("Wymiary: {}×{} px", src.w, src.h))
+                            .size(11.2)
+                            .color(TEXT_MUTED),
+                    );
+                    if !src.exif_camera.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("Sprzęt: {}", src.exif_camera))
+                                .size(11.2)
+                                .color(TEXT_PRIMARY),
+                        );
+                    }
+                    if !src.exif_shooting.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&src.exif_shooting)
+                                .size(11.2)
+                                .color(ACCENT_GOLD),
+                        );
+                    }
+                    if let Some(ref dt) = src.exif_date {
+                        ui.label(
+                            egui::RichText::new(format!("Data: {dt}"))
+                                .size(10.8)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                }
+
                 ui.add_space(10.0);
                 ui.separator();
                 ui.strong("Akcje na serii");
@@ -328,7 +360,7 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
-                    ui.heading("Retusz 1.1 — Biblioteka Studio");
+                    ui.heading("Retusz 1.2 — Biblioteka Studio");
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new("Wybierz folder po lewej z „Ostatnich katalogów” lub kliknij „Otwórz folder…”")
