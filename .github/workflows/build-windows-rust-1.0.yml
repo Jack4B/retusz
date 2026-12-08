@@ -61,3 +61,11 @@ jobs:
           path: |
             Retusz-1.0.0-Setup-x64.exe
             Retusz-1.0.0-windows-x64.zip
+      - name: Publish GitHub Release (tag v1.* only)
+        if: startsWith(github.ref, 'refs/tags/v1.')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" Retusz-1.0.0-Setup-x64.exe Retusz-1.0.0-windows-x64.zip --latest --title "Retusz ${{ github.ref_name }} (Native Rust + wgpu)" --notes "Pierwsze w 100% natywne wydanie Retusz w języku Rust (wgpu + egui + rayon, zero Pythona, ~18 MB binarka). Zawiera instalator Windows x64 (Retusz-1.0.0-Setup-x64.exe) oraz paczkę portable (Retusz-1.0.0-windows-x64.zip): pełny potok 16-bit end-to-end (TIFF16/PNG16 + ICC sRGB/Display P3/Adobe RGB), Studio RAW ProPhoto/Filmic DRT, Dual-LUT GPU WGSL, 8-kanałowy HSL OKLCh, 3-torowy Color Grading, Plastyka 3D 2-osiowa, D&B v2, De-Shine, Światło mieszane LED, Cienie pod oczami, Ziarno 35 mm, Migawki A/B oraz Transfer gradingu AI (BGU)."
+

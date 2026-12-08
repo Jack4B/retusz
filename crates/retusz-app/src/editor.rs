@@ -191,7 +191,7 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         if ui.add_sized([98.0, 26.0], egui::Button::new("✦ Auto Ton AI")).clicked() {
                             app.run_auto_tone();
                         }
-                        if ui.add_sized([96.0, 26.0], egui::Button::new("⚖ Auto WB")).clicked() {
+                        if ui.add_sized([96.0, 26.0], egui::Button::new("Auto WB")).clicked() {
                             app.run_auto_wb();
                         }
                         if ui.add_sized([104.0, 26.0], egui::Button::new("↺ Czyste 0%")).clicked() {

@@ -22,7 +22,7 @@ use retusz_core::skin_physics::{
 };
 use retusz_core::tone::auto_tone_params;
 use retusz_core::wb::{auto_wb_scene, solve_eyedropper};
-use retusz_gpu::{render_studio_dual_lut_cpu, GpuRenderer, StudioFrameOpts};
+use retusz_gpu::{render_studio_dual_lut_cpu, GpuPhotoSession, GpuRenderer, StudioFrameOpts};
 use retusz_io::icc::{convert_u16, ColorSpace};
 use retusz_io::loader::{load_photo_u16, load_preview_u8};
 use retusz_io::raw::RawProfile;
@@ -175,10 +175,15 @@ pub struct RetuszStudioApp {
 
     // Engine & Telemetry
     pub gpu: Option<GpuRenderer>,
+    pub gpu_session: Option<GpuPhotoSession>,
     pub gpu_label: String,
     pub last_render_ms: f64,
     pub dirty: bool,
     pub status: String,
+
+    // Optional headless screenshot capture (--screenshot <path>)
+    pub screenshot_out: Option<PathBuf>,
+    pub screenshot_frames: u32,
 }
 
 impl RetuszStudioApp {
@@ -195,7 +200,7 @@ impl RetuszStudioApp {
         let fullscreen = settings.window_mode == "fullscreen";
 
         let mut app = Self {
-            mode: if initial_path.is_some() { AppMode::Edycja } else { AppMode::Biblioteka },
+            mode: if initial_path.as_deref().is_some_and(|p| p.is_file()) { AppMode::Edycja } else { AppMode::Biblioteka },
             focus_mode: false,
             show_filmstrip: true,
             fullscreen,
@@ -262,10 +267,13 @@ impl RetuszStudioApp {
             export_opts,
             export_all_series: false,
             gpu,
+            gpu_session: None,
             gpu_label,
             last_render_ms: 0.0,
             dirty: false,
             status: "Retusz 1.0 (Native Rust) · Gotowy".into(),
+            screenshot_out: None,
+            screenshot_frames: 0,
         };
 
         // Immediately discover workspace folders from last_folder or home/Pictures so Biblioteka (G) is populated on launch!
@@ -427,6 +435,7 @@ impl RetuszStudioApp {
             self.history = vec![HistoryEntry { label: "Otwarcie zdjęcia".into(), params }];
             self.history_pos = 0;
             self.tex_src = None;
+            self.gpu_session = None;
             self.zoom = 1.0;
             self.pan = egui::Vec2::ZERO;
             self.dirty = true;
@@ -762,9 +771,28 @@ impl RetuszStudioApp {
             show_mask: self.show_mask_overlay,
         };
         let mut out = if let Some(ref gpu) = self.gpu {
-            gpu.render_studio_dual_lut(
-                &base, src.w, src.h, &lut_bg, &lut_sk, &skin, src.w, src.h, &gain_rgb, src.w, src.h, frame_opts,
-            )
+            let can_reuse = self.gpu_session.as_ref().is_some_and(|s| {
+                s.w == src.w
+                    && s.h == src.h
+                    && s.mask_w == src.w
+                    && s.mask_h == src.h
+                    && s.gain_w == src.w
+                    && s.gain_h == src.h
+            });
+            if can_reuse {
+                let s = self.gpu_session.as_ref().unwrap();
+                s.update_source_same_size(&base);
+                s.update_spatial_same_size(Some(&skin), Some(&gain_rgb));
+                s.update_luts(&lut_bg, &lut_sk);
+                s.dispatch(frame_opts)
+            } else {
+                let s = gpu.create_session(
+                    &base, src.w, src.h, &lut_bg, &lut_sk, &skin, src.w, src.h, &gain_rgb, src.w, src.h,
+                );
+                let px = s.dispatch(frame_opts);
+                self.gpu_session = Some(s);
+                px
+            }
         } else {
             render_studio_dual_lut_cpu(
                 &base, src.w, src.h, &lut_bg, &lut_sk, &skin, src.w, src.h, &gain_rgb, src.w, src.h, frame_opts,

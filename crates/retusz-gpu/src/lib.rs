@@ -7,6 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use retusz_core::color::Lut3D;
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 pub const SHADER_MAIN_WGSL: &str = include_str!("shaders/render_main.wgsl");
@@ -37,24 +38,26 @@ pub struct StudioFrameOpts {
 }
 
 pub struct GpuRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    pipeline: Arc<wgpu::ComputePipeline>,
     bgl: wgpu::BindGroupLayout,
     pub adapter_name: String,
 }
 
 /// Persistent GPU photo session: uploads the source image once on photo load so dragging sliders
 /// updates only the small 33^3 LUT buffers (~576 KB) via `queue.write_buffer` with zero reallocations.
-pub struct GpuPhotoSession<'a> {
-    gpu: &'a GpuRenderer,
-    w: usize,
-    h: usize,
+pub struct GpuPhotoSession {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    pipeline: Arc<wgpu::ComputePipeline>,
+    pub w: usize,
+    pub h: usize,
     lut_n: usize,
-    mask_w: usize,
-    mask_h: usize,
-    gain_w: usize,
-    gain_h: usize,
+    pub mask_w: usize,
+    pub mask_h: usize,
+    pub gain_w: usize,
+    pub gain_h: usize,
     u_buf: wgpu::Buffer,
     src_buf: wgpu::Buffer,
     lut_bg_buf: wgpu::Buffer,
@@ -165,13 +168,19 @@ impl GpuRenderer {
             cache: None,
         });
 
-        Some(Self { device, queue, pipeline, bgl, adapter_name })
+        Some(Self {
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            pipeline: Arc::new(pipeline),
+            bgl,
+            adapter_name,
+        })
     }
 
     /// Create a persistent GPU photo session for 60 FPS interactive slider updates.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_session<'a>(
-        &'a self,
+    pub fn create_session(
+        &self,
         rgb8: &[u8],
         w: usize,
         h: usize,
@@ -183,7 +192,7 @@ impl GpuRenderer {
         gain_rgb: &[f32],
         gain_w: usize,
         gain_h: usize,
-    ) -> GpuPhotoSession<'a> {
+    ) -> GpuPhotoSession {
         let n = (w * h).max(1);
         let src_packed = pack_rgb8_u32(rgb8, w * h);
         let lut_bg_v4 = lut_to_vec4(lut_bg);
@@ -270,7 +279,9 @@ impl GpuRenderer {
         });
 
         GpuPhotoSession {
-            gpu: self,
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            pipeline: self.pipeline.clone(),
             w,
             h,
             lut_n: lut_bg.n,
@@ -350,26 +361,26 @@ impl GpuRenderer {
     }
 }
 
-impl<'a> GpuPhotoSession<'a> {
+impl GpuPhotoSession {
     /// Update only the dual 33^3 LUTs on the GPU (~576 KB write, zero buffer reallocations).
     pub fn update_luts(&self, lut_bg: &Lut3D, lut_sk: &Lut3D) {
         let bg_v4 = lut_to_vec4(lut_bg);
         let sk_v4 = lut_to_vec4(lut_sk);
-        self.gpu.queue.write_buffer(&self.lut_bg_buf, 0, bytemuck::cast_slice(&bg_v4));
-        self.gpu.queue.write_buffer(&self.lut_sk_buf, 0, bytemuck::cast_slice(&sk_v4));
+        self.queue.write_buffer(&self.lut_bg_buf, 0, bytemuck::cast_slice(&bg_v4));
+        self.queue.write_buffer(&self.lut_sk_buf, 0, bytemuck::cast_slice(&sk_v4));
     }
 
     /// Update spatial skin mask / 3-channel gain buffers when dimensions match the session.
     pub fn update_spatial_same_size(&self, skin_mask: Option<&[f32]>, gain_rgb: Option<&[f32]>) {
         if let Some(m) = skin_mask {
             if m.len() == self.mask_w * self.mask_h && !m.is_empty() {
-                self.gpu.queue.write_buffer(&self.skin_buf, 0, bytemuck::cast_slice(m));
+                self.queue.write_buffer(&self.skin_buf, 0, bytemuck::cast_slice(m));
             }
         }
         if let Some(g) = gain_rgb {
             if g.len() == self.gain_w * self.gain_h * 3 && !g.is_empty() {
                 let gv4 = gain3_to_vec4(g);
-                self.gpu.queue.write_buffer(&self.gain_buf, 0, bytemuck::cast_slice(&gv4));
+                self.queue.write_buffer(&self.gain_buf, 0, bytemuck::cast_slice(&gv4));
             }
         }
     }
@@ -378,7 +389,7 @@ impl<'a> GpuPhotoSession<'a> {
     pub fn update_source_same_size(&self, rgb8: &[u8]) {
         if rgb8.len() == self.w * self.h * 3 {
             let packed = pack_rgb8_u32(rgb8, self.w * self.h);
-            self.gpu.queue.write_buffer(&self.src_buf, 0, bytemuck::cast_slice(&packed));
+            self.queue.write_buffer(&self.src_buf, 0, bytemuck::cast_slice(&packed));
         }
     }
 
@@ -402,24 +413,24 @@ impl<'a> GpuPhotoSession<'a> {
             _pad0: 0.0,
             _pad1: 0.0,
         };
-        self.gpu.queue.write_buffer(&self.u_buf, 0, bytemuck::bytes_of(&u));
+        self.queue.write_buffer(&self.u_buf, 0, bytemuck::bytes_of(&u));
 
         let byte_size = (n * std::mem::size_of::<u32>()) as u64;
-        let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&self.gpu.pipeline);
+            cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &self.bg, &[]);
             let gx = ((self.w as u32) + 15) / 16;
             let gy = ((self.h as u32) + 15) / 16;
             cpass.dispatch_workgroups(gx, gy, 1);
         }
         enc.copy_buffer_to_buffer(&self.dst_buf, 0, &self.read_buf, 0, byte_size);
-        self.gpu.queue.submit(Some(enc.finish()));
+        self.queue.submit(Some(enc.finish()));
 
         let slice = self.read_buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.gpu.device.poll(wgpu::Maintain::Wait);
+        self.device.poll(wgpu::Maintain::Wait);
 
         let data = slice.get_mapped_range();
         let out_packed: &[u32] = bytemuck::cast_slice(&data);

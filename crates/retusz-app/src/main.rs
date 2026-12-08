@@ -37,6 +37,9 @@ struct CliArgs {
     /// Optional reference photo to load
     #[arg(long)]
     reference: Option<PathBuf>,
+    /// Optional PNG path: capture a screenshot of the Studio GUI after rendering and exit cleanly
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -242,14 +245,14 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     if ui.button("?").on_hover_text("Skróty klawiszowe i pomoc").clicked() {
                         app.show_help_dialog = !app.show_help_dialog;
                     }
-                    if ui.button("⚙").on_hover_text("Ustawienia").clicked() {
+                    if ui.button("Ustawienia").on_hover_text("Ustawienia aplikacji i profilu RAW").clicked() {
                         app.show_settings_dialog = !app.show_settings_dialog;
                     }
-                    if ui.button("⛶").on_hover_text("Pełny ekran (F11)").clicked() {
+                    if ui.button("F11").on_hover_text("Pełny ekran bez ramek (F11)").clicked() {
                         app.fullscreen = !app.fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
                     }
-                    if ui.selectable_label(app.focus_mode, "◐ Skupienie").clicked() {
+                    if ui.selectable_label(app.focus_mode, "Skupienie").clicked() {
                         app.focus_mode = !app.focus_mode;
                     }
                 });
@@ -282,6 +285,32 @@ impl eframe::App for RetuszStudioApp {
         }
 
         dialogs::draw_dialogs(self, ctx);
+
+        // Headless/Xvfb visual screenshot verification hook (--screenshot <out.png>)
+        if let Some(ref out_path) = self.screenshot_out.clone() {
+            let mut saved = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        let (w, h) = (image.width() as u32, image.height() as u32);
+                        let raw: Vec<u8> = image.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b(), c.a()]).collect();
+                        if let Some(rgba) = image::RgbaImage::from_raw(w, h, raw) {
+                            let _ = rgba.save(out_path);
+                            saved = true;
+                        }
+                    }
+                }
+            });
+            if saved {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.screenshot_frames += 1;
+                if self.screenshot_frames == 4 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                }
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -438,19 +467,24 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1120.0, 700.0])
         .with_title("Retusz 1.0 — Studio Portretowe (Native Rust + wgpu)");
-    if settings.window_mode == "fullscreen" {
-        vp = vp.with_fullscreen(true);
-    } else if settings.window_mode == "maximized" {
-        vp = vp.with_maximized(true);
+    if args.screenshot.is_none() {
+        if settings.window_mode == "fullscreen" {
+            vp = vp.with_fullscreen(true);
+        } else if settings.window_mode == "maximized" {
+            vp = vp.with_maximized(true);
+        }
     }
 
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    let screenshot_out = args.screenshot;
     eframe::run_native(
         "Retusz 1.0",
         options,
         Box::new(move |cc| {
             apply_studio_visuals(&cc.egui_ctx);
-            Ok(Box::new(RetuszStudioApp::new(args.path, args.reference)))
+            let mut app = RetuszStudioApp::new(args.path, args.reference);
+            app.screenshot_out = screenshot_out;
+            Ok(Box::new(app))
         }),
     )
 }

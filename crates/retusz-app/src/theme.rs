@@ -30,12 +30,36 @@ pub fn apply_studio_visuals(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(52, 57, 70);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    visuals.widgets.active.bg_fill = ACCENT_GOLD;
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(235, 168, 52, 72);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_GOLD);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(76, 62, 34);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(56, 46, 26);
+    visuals.selection.stroke = egui::Stroke::new(1.2_f32, ACCENT_GOLD);
     visuals.window_rounding = egui::Rounding::same(8.0);
     ctx.set_visuals(visuals);
+
+    // Load a clean system sans-serif font with full Polish (ą ć ę ł ń ó ś ź ż) + technical symbol coverage
+    let font_candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ];
+    for fp in font_candidates {
+        if let Ok(bytes) = std::fs::read(fp) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "studio_ui_font".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "studio_ui_font".to_owned());
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,10 +105,10 @@ pub fn studio_slider(
             }
         });
     });
-    let resp = ui.add_sized(
-        [ui.available_width(), 18.0],
-        egui::Slider::new(val, range).show_value(false).trailing_fill(true),
-    );
+    let prev_w = ui.spacing().slider_width;
+    ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(160.0);
+    let resp = ui.add(egui::Slider::new(val, range).show_value(false).trailing_fill(true));
+    ui.spacing_mut().slider_width = prev_w;
     if resp.double_clicked() {
         *val = default;
         changed = true;

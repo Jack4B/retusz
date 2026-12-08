@@ -41,7 +41,7 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         let p = PathBuf::from(&rec);
                         let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or(&rec);
                         let is_cur = app.series.as_ref().map(|s| s.folder == p).unwrap_or(false);
-                        if ui.selectable_label(is_cur, format!("📁 {nm}")).on_hover_text(&rec).clicked() {
+                        if ui.selectable_label(is_cur, format!("▸ {nm}")).on_hover_text(&rec).clicked() {
                             app.open_path(&p);
                         }
                     }
@@ -55,7 +55,7 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     let nm = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Folder");
                     let is_cur = app.series.as_ref().map(|s| s.folder == dir).unwrap_or(false);
                     if ui
-                        .selectable_label(is_cur, format!("📂 {nm} ({cnt})"))
+                        .selectable_label(is_cur, format!("▪ {nm} ({cnt})"))
                         .on_hover_text(dir.display().to_string())
                         .clicked()
                     {
@@ -123,7 +123,7 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     let bank = ser.reference_bank.clone();
                     for b in bank {
                         let nm = b.file_name().and_then(|s| s.to_str()).unwrap_or("wzorzec");
-                        if ui.small_button(format!("🎨 {nm}")).clicked() {
+                        if ui.small_button(format!("● {nm}")).clicked() {
                             app.set_reference(&b);
                         }
                     }
@@ -246,38 +246,45 @@ pub fn draw_library(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                             .rounding(6.0)
                             .inner_margin(6.0)
                             .show(ui, |ui| {
-                                ui.set_width(card_w);
-                                let img_h = card_w * 0.72;
-                                if let Some(tex) = app.thumb_cache.get(path) {
-                                    let sz = tex.size_vec2();
-                                    let sc = (card_w / sz.x).min(img_h / sz.y);
-                                    ui.vertical_centered(|ui| {
-                                        ui.image((tex.id(), sz * sc));
+                                ui.vertical(|ui| {
+                                    ui.set_width(card_w);
+                                    let img_h = card_w * 0.78;
+                                    if let Some(tex) = app.thumb_cache.get(path) {
+                                        let sz = tex.size_vec2();
+                                        let sc = (card_w / sz.x).min(img_h / sz.y);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(card_w, img_h),
+                                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                            |ui| {
+                                                ui.image((tex.id(), sz * sc));
+                                            },
+                                        );
+                                    } else {
+                                        ui.allocate_exact_size(egui::vec2(card_w, img_h), egui::Sense::click());
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let nm = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                        ui.add(egui::Label::new(egui::RichText::new(nm).size(11.5)).truncate());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if pr.flag > 0 {
+                                                ui.label(egui::RichText::new("⚑").color(FLAG_PICK));
+                                            } else if pr.flag < 0 {
+                                                ui.label(egui::RichText::new("✕").color(FLAG_REJECT));
+                                            }
+                                            if edited {
+                                                ui.label(egui::RichText::new("●").color(ACCENT_GOLD));
+                                            }
+                                        });
                                     });
-                                } else {
-                                    ui.allocate_exact_size(egui::vec2(card_w, img_h), egui::Sense::click());
-                                }
-                                ui.horizontal(|ui| {
-                                    let nm = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                                    ui.add(egui::Label::new(egui::RichText::new(nm).size(11.0)).truncate());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if pr.flag > 0 {
-                                            ui.label(egui::RichText::new("⚑").color(FLAG_PICK));
-                                        } else if pr.flag < 0 {
-                                            ui.label(egui::RichText::new("✕").color(FLAG_REJECT));
-                                        }
-                                        if edited {
-                                            ui.label(egui::RichText::new("●").color(ACCENT_GOLD));
-                                        }
-                                    });
+                                    if pr.rating > 0 {
+                                        ui.label(
+                                            egui::RichText::new("★".repeat(pr.rating as usize))
+                                                .size(10.5)
+                                                .color(ACCENT_GOLD),
+                                        );
+                                    }
                                 });
-                                if pr.rating > 0 {
-                                    ui.label(
-                                        egui::RichText::new("★".repeat(pr.rating as usize))
-                                            .size(10.5)
-                                            .color(ACCENT_GOLD),
-                                    );
-                                }
                             })
                             .response
                             .interact(egui::Sense::click());
