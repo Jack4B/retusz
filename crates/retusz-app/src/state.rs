@@ -1,11 +1,13 @@
-//! Core Studio application state (`retusz-app` v1.1):
-//! - Hybrid CPU (Rayon SIMD) + GPU (egui display / optional wgpu compute) engine optimized for Intel iGPU
-//! - 3-level render cache (`skin` + `base` + `spatial_gain`) + 768px/17³ interactive drag proxy -> 33³ full-res settle
+//! Core Studio application state (`retusz-app` v1.3 Real-Time Engine):
+//! - Asynchronous Latest-Wins background RenderWorker: ZERO UI-thread stalls, 60–144 FPS sliders
+//! - Full crisp preview resolution ALWAYS (zero blurry 768px downscale proxy, zero DX12 texture resize!)
+//! - 4-stage worker-private cache (`skin` -> `base` -> `RelightPrepCache` -> `spatial_gain`)
 //! - Non-blocking background thumbnail loader for Library & Edycja bottom filmstrip carousel (`F6`)
 //! - 100% Python v0.9.x database compatibility (`settings.json`, `retusz-seria.json`, `*.retusz.json`, per-photo references)
-//! - Content-Aware Object Removal (`Obiekt O`), ColorChecker 24, Snapshots A/B, Named History & Selective Copy.
+//! - Content-Aware Object Removal (`Obiekt O`), Local Adjustment Masks (`Maski L`), ColorChecker 24, Snapshots A/B, Named History.
 //! Author: Jack4B.
 
+use crate::render_worker::{PhotoContext, RenderJob, RenderWorker};
 use eframe::egui;
 use retusz_ai::depth::depth_luma_fallback;
 use retusz_ai::faces::{detect_faces_fallback, FaceDetection};
@@ -13,45 +15,30 @@ use retusz_core::bgu::{fit_bgu, PreviewCache};
 use retusz_core::colorchecker::{calibrate_from_patches, calibrate_from_quad, ChartReport};
 use retusz_core::cube_lut::load_cube_lut_cached;
 use retusz_core::curve::ToneCurve;
-use retusz_core::dnb::{apply_mask_strokes, dodge_burn_v2, skin_mask, FaceBox};
+use retusz_core::dnb::{skin_mask, FaceBox};
 use retusz_core::export::{export_batch_parallel, export_photo, ExportOptions};
-use retusz_core::histo::{compute_histogram, Histogram};
-use retusz_core::inpaint::{
-    apply_object_removals_u8, InpaintMode, ObjectRemovalOp, ObjectShape,
-};
-use retusz_core::masks::{
-    apply_local_masks_u8, apply_mask_rubylith_u8, has_active_local_masks, LocalMask,
-};
-use retusz_core::optics::{
-    apply_lens_optics_u8, apply_orientation_rgb, apply_orientation_scalar, has_lens_optics,
-    has_orientation_change, transform_faces, transform_landmarks,
-};
+use retusz_core::histo::Histogram;
+use retusz_core::inpaint::{InpaintMode, ObjectRemovalOp, ObjectShape};
+use retusz_core::masks::LocalMask;
+use retusz_core::optics::{apply_orientation_rgb, has_orientation_change};
 use retusz_core::params::{
     builtin_presets, BrushStroke, CopyGroups, HealStroke, MaskStroke, Params, Preset, Snapshot,
     TransferParams,
 };
-use retusz_core::pipeline::{
-    build_studio_luts_grid, compute_spatial_gain_rgb, has_spatial_gain, render_photo_u16,
-    ReferenceStats,
-};
+use retusz_core::pipeline::{render_photo_u16, ReferenceStats};
 use retusz_core::settings::{canonical_clean, Settings};
 use retusz_core::sidecar::{list_images_in_dir, oklab_signature, Series};
-use retusz_core::skin_physics::{
-    apply_heal_strokes_u8, apply_portrait_details_u8, Landmarks5,
-};
+use retusz_core::skin_physics::Landmarks5;
 use retusz_core::tone::auto_tone_params;
 use retusz_core::wb::{auto_wb_scene, solve_eyedropper};
-use retusz_gpu::{render_studio_dual_lut_cpu, GpuPhotoSession, GpuRenderer, StudioFrameOpts};
 use retusz_io::icc::{convert_u16, ColorSpace};
 use retusz_io::loader::{load_photo_u16, load_preview_u8};
 use retusz_io::raw::RawProfile;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -122,60 +109,12 @@ pub struct LoadedPreview {
     pub exif_date: Option<String>,
 }
 
-/// Downsampled interactive drag proxy (<= 768px) for guaranteed 60-150 FPS slider response on Intel iGPU.
-#[derive(Debug, Clone)]
-pub struct DragProxy {
-    pub w: usize,
-    pub h: usize,
-    pub rgb8: Vec<u8>,
-    pub skin_full: Vec<f32>,
-    pub depth: Vec<f32>,
-    pub faces: Vec<FaceDetection>,
-}
-
 /// Background decoded thumbnail payload sent from worker thread to UI thread.
 pub struct DecodedThumb {
     pub path: PathBuf,
     pub w: usize,
     pub h: usize,
     pub rgb8: Vec<u8>,
-}
-
-fn downsample_rgb8_box(src: &[u8], w: usize, h: usize, max_side: usize) -> (Vec<u8>, usize, usize) {
-    if w.max(h) <= max_side || w == 0 || h == 0 {
-        return (src.to_vec(), w, h);
-    }
-    let sc = max_side as f32 / w.max(h) as f32;
-    let nw = ((w as f32 * sc).round() as usize).max(16);
-    let nh = ((h as f32 * sc).round() as usize).max(16);
-    let mut out = vec![0u8; nw * nh * 3];
-    for y in 0..nh {
-        let sy = ((y as f32 + 0.5) * h as f32 / nh as f32).min((h - 1) as f32) as usize;
-        for x in 0..nw {
-            let sx = ((x as f32 + 0.5) * w as f32 / nw as f32).min((w - 1) as f32) as usize;
-            let si = (sy * w + sx) * 3;
-            let di = (y * nw + x) * 3;
-            out[di] = src[si];
-            out[di + 1] = src[si + 1];
-            out[di + 2] = src[si + 2];
-        }
-    }
-    (out, nw, nh)
-}
-
-fn downsample_f32(src: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> Vec<f32> {
-    if src.len() != w * h || (w == nw && h == nh) {
-        return src.to_vec();
-    }
-    let mut out = vec![0.0f32; nw * nh];
-    for y in 0..nh {
-        let sy = (y * h) / nh;
-        for x in 0..nw {
-            let sx = (x * w) / nw;
-            out[y * nw + x] = src[sy * w + sx];
-        }
-    }
-    out
 }
 
 pub struct RetuszStudioApp {
@@ -201,13 +140,13 @@ pub struct RetuszStudioApp {
     pub thumb_tx: Sender<(PathBuf, RawProfile)>,
     pub thumb_rx: Receiver<DecodedThumb>,
 
-    // Active Photo & Cached Analysis (Full + Interactive 768px Proxy)
+    // Active Photo & Full-Res Immutable PhotoContext shared via Arc with RenderWorker
     pub src: Option<LoadedPreview>,
-    pub proxy: Option<DragProxy>,
+    pub photo_ctx: Option<Arc<PhotoContext>>,
+    pub photo_gen: u64,
     pub faces: Vec<FaceDetection>,
     pub skin_mask_full: Vec<f32>,
     pub depth_map: Vec<f32>,
-    pub res_rgb8: Vec<u8>,
     pub res_w: usize,
     pub res_h: usize,
     pub skin_vectorscope: Vec<(f32, f32)>,
@@ -302,26 +241,14 @@ pub struct RetuszStudioApp {
     pub export_opts: ExportOptions,
     pub export_all_series: bool,
 
-    // Hybrid Engine, 3-Level Render Cache (Full & Proxy), Interactive Drag/Settle State
-    pub gpu: Option<GpuRenderer>,
-    pub gpu_session: Option<GpuPhotoSession>,
+    // Asynchronous Latest-Wins Real-Time Render Worker (v1.3)
+    pub worker: RenderWorker,
     pub gpu_label: String,
-    pub cached_skin_sig: u64,
-    pub cached_skin: Vec<f32>,
-    pub cached_base_sig: u64,
-    pub cached_base_dims: (usize, usize),
-    pub cached_base_rgb8: Vec<u8>,
-    pub cached_gain_sig: u64,
-    pub cached_gain_rgb: Vec<f32>,
-    pub proxy_skin_sig: u64,
-    pub proxy_skin: Vec<f32>,
-    pub proxy_base_sig: u64,
-    pub proxy_base_dims: (usize, usize),
-    pub proxy_base_rgb8: Vec<u8>,
-    pub proxy_gain_sig: u64,
-    pub proxy_gain_rgb: Vec<f32>,
+    pub render_gen: u64,
+    pub applied_gen: u64,
+    pub is_slider_dragging: bool,
+    pub pending_full_settle: bool,
     pub interactive_drag: bool,
-    pub settle_deadline: Option<Instant>,
     pub last_render_ms: f64,
     pub dirty: bool,
     pub status: String,
@@ -334,11 +261,8 @@ pub struct RetuszStudioApp {
 impl RetuszStudioApp {
     pub fn new(initial_path: Option<PathBuf>, reference: Option<PathBuf>) -> Self {
         let settings = Settings::load();
-        let gpu = GpuRenderer::try_new();
-        let gpu_label = gpu
-            .as_ref()
-            .map(|g| format!("Hybryda CPU+GPU ({})", g.adapter_name))
-            .unwrap_or_else(|| "CPU (Rayon SIMD)".to_string());
+        let worker = RenderWorker::spawn();
+        let gpu_label = worker.gpu_label.clone();
         let presets = Self::load_all_presets();
         let open_sections: HashSet<String> = settings.open_panels.iter().cloned().collect();
         let export_opts = settings.export.clone();
@@ -389,11 +313,11 @@ impl RetuszStudioApp {
             thumb_tx,
             thumb_rx,
             src: None,
-            proxy: None,
+            photo_ctx: None,
+            photo_gen: 0,
             faces: Vec::new(),
             skin_mask_full: Vec::new(),
             depth_map: Vec::new(),
-            res_rgb8: Vec::new(),
             res_w: 0,
             res_h: 0,
             skin_vectorscope: Vec::new(),
@@ -420,7 +344,7 @@ impl RetuszStudioApp {
             hsl_tab: 1,
             curve_channel: 0,
             curve_drag_idx: None,
-            hovered_hint: "Wskazówka: dwuklik na suwaku zeruje · F7 = Presety · L = Maski · Spacja = oryginał.".into(),
+            hovered_hint: "Wskazówka: dwuklik na suwaku zeruje · Shift = precyzja · F7 = Presety · Spacja = oryginał.".into(),
             active_tool: LocalTool::None,
             brush_mode_burn: false,
             brush_size: 0.035,
@@ -468,28 +392,16 @@ impl RetuszStudioApp {
             copy_groups: CopyGroups::default(),
             export_opts,
             export_all_series: false,
-            gpu,
-            gpu_session: None,
+            worker,
             gpu_label,
-            cached_skin_sig: 0,
-            cached_skin: Vec::new(),
-            cached_base_sig: 0,
-            cached_base_dims: (0, 0),
-            cached_base_rgb8: Vec::new(),
-            cached_gain_sig: 0,
-            cached_gain_rgb: Vec::new(),
-            proxy_skin_sig: 0,
-            proxy_skin: Vec::new(),
-            proxy_base_sig: 0,
-            proxy_base_dims: (0, 0),
-            proxy_base_rgb8: Vec::new(),
-            proxy_gain_sig: 0,
-            proxy_gain_rgb: Vec::new(),
+            render_gen: 0,
+            applied_gen: 0,
+            is_slider_dragging: false,
+            pending_full_settle: false,
             interactive_drag: false,
-            settle_deadline: None,
             last_render_ms: 0.0,
             dirty: false,
-            status: "Retusz 1.2 (Studio Ciemniowe FOSS · Hybryda CPU+GPU) · Gotowy".into(),
+            status: "Retusz 1.3 (Studio Ciemniowe FOSS · Silnik Real-Time CPU+GPU) · Gotowy".into(),
             screenshot_out: None,
             screenshot_frames: 0,
         };
@@ -715,7 +627,7 @@ impl RetuszStudioApp {
                 self.select_photo(0);
             } else {
                 self.src = None;
-                self.proxy = None;
+                self.photo_ctx = None;
             }
         }
     }
@@ -754,40 +666,16 @@ impl RetuszStudioApp {
                 vec![0.0f32; loaded.w * loaded.h]
             };
             self.depth_map = depth_luma_fallback(&loaded.rgb8, loaded.w, loaded.h, &faces_norm);
-
-            // Build 768px interactive drag proxy ONCE on load (guarantees 60-150 FPS dragging!)
-            let (prgb, pw, ph) = downsample_rgb8_box(&loaded.rgb8, loaded.w, loaded.h, 768);
-            let pskin = downsample_f32(&self.skin_mask_full, loaded.w, loaded.h, pw, ph);
-            let pdepth = downsample_f32(&self.depth_map, loaded.w, loaded.h, pw, ph);
-            let sx = pw as f32 / loaded.w.max(1) as f32;
-            let sy = ph as f32 / loaded.h.max(1) as f32;
-            let pfaces: Vec<FaceDetection> = faces
-                .iter()
-                .map(|f| FaceDetection {
-                    box_px: [
-                        f.box_px[0] * sx,
-                        f.box_px[1] * sy,
-                        f.box_px[2] * sx,
-                        f.box_px[3] * sy,
-                    ],
-                    landmarks: [
-                        [f.landmarks[0][0] * sx, f.landmarks[0][1] * sy],
-                        [f.landmarks[1][0] * sx, f.landmarks[1][1] * sy],
-                        [f.landmarks[2][0] * sx, f.landmarks[2][1] * sy],
-                        [f.landmarks[3][0] * sx, f.landmarks[3][1] * sy],
-                        [f.landmarks[4][0] * sx, f.landmarks[4][1] * sy],
-                    ],
-                    score: f.score,
-                })
-                .collect();
-            self.proxy = Some(DragProxy {
-                w: pw,
-                h: ph,
-                rgb8: prgb,
-                skin_full: pskin,
-                depth: pdepth,
-                faces: pfaces,
-            });
+            self.photo_gen = self.photo_gen.wrapping_add(1).max(1);
+            self.photo_ctx = Some(Arc::new(PhotoContext {
+                photo_gen: self.photo_gen,
+                w: loaded.w,
+                h: loaded.h,
+                rgb8: loaded.rgb8.clone(),
+                skin_full: self.skin_mask_full.clone(),
+                depth: self.depth_map.clone(),
+                faces: faces.clone(),
+            }));
             self.faces = faces;
 
             let exif_shooting = loaded.meta.shooting_summary();
@@ -850,33 +738,17 @@ impl RetuszStudioApp {
             self.history_pos = 0;
             self.tex_src = None;
             self.tex_src_orient_sig = 0;
-            self.gpu_session = None;
-            self.invalidate_render_caches();
             self.pending_obj_shapes.clear();
             self.pending_rect_start = None;
             self.pending_rect_cur = None;
             self.cc_corners.clear();
             self.zoom = 1.0;
             self.pan = egui::Vec2::ZERO;
+            self.is_slider_dragging = false;
+            self.pending_full_settle = false;
             self.interactive_drag = false;
-            self.settle_deadline = None;
             self.dirty = true;
         }
-    }
-
-    pub fn invalidate_render_caches(&mut self) {
-        self.cached_skin_sig = 0;
-        self.cached_skin.clear();
-        self.cached_base_sig = 0;
-        self.cached_base_rgb8.clear();
-        self.cached_gain_sig = 0;
-        self.cached_gain_rgb.clear();
-        self.proxy_skin_sig = 0;
-        self.proxy_skin.clear();
-        self.proxy_base_sig = 0;
-        self.proxy_base_rgb8.clear();
-        self.proxy_gain_sig = 0;
-        self.proxy_gain_rgb.clear();
     }
 
     /// Set the series-wide default reference (used by photos without an individual override).
@@ -1519,67 +1391,31 @@ impl RetuszStudioApp {
         self.dirty = true;
     }
 
-    /// 3-level cache signatures: `(skin_sig, base_sig, spatial_gain_sig)`.
-    /// Dragging Exposure/Contrast/WB/HSL/Grading/Curve/LUT/Vignette hits ALL THREE caches (0.0 ms overhead!).
-    fn compute_stage_signatures(&self) -> (u64, u64, u64) {
-        let mut h_skin = DefaultHasher::new();
-        self.idx.hash(&mut h_skin);
-        self.params.rotate_90.hash(&mut h_skin);
-        self.params.flip_h.hash(&mut h_skin);
-        self.params.flip_v.hash(&mut h_skin);
-        self.params.mask_strokes.len().hash(&mut h_skin);
-        if let Ok(s) = serde_json::to_string(&self.params.mask_strokes) {
-            s.hash(&mut h_skin);
-        }
-        let skin_sig = h_skin.finish();
-
-        let mut h_base = DefaultHasher::new();
-        skin_sig.hash(&mut h_base);
-        self.params.lens_distortion.to_bits().hash(&mut h_base);
-        self.params.lens_ca_red.to_bits().hash(&mut h_base);
-        self.params.lens_ca_blue.to_bits().hash(&mut h_base);
-        self.params.lens_defringe.to_bits().hash(&mut h_base);
-        self.params.db.to_bits().hash(&mut h_base);
-        self.params.blemish.to_bits().hash(&mut h_base);
-        self.params.under_eye.to_bits().hash(&mut h_base);
-        self.params.eyes_teeth.to_bits().hash(&mut h_base);
-        if let Ok(s) = serde_json::to_string(&self.params.heal_strokes) {
-            s.hash(&mut h_base);
-        }
-        if let Ok(s) = serde_json::to_string(&self.params.object_removals) {
-            s.hash(&mut h_base);
-        }
-        let base_sig = h_base.finish();
-
-        let mut h_gain = DefaultHasher::new();
-        base_sig.hash(&mut h_gain);
-        self.params.clarity.to_bits().hash(&mut h_gain);
-        self.params.plastic.to_bits().hash(&mut h_gain);
-        self.params.light_x.to_bits().hash(&mut h_gain);
-        self.params.light_y.to_bits().hash(&mut h_gain);
-        self.params.bg_exposure.to_bits().hash(&mut h_gain);
-        self.params.deshine.to_bits().hash(&mut h_gain);
-        self.params.mixed_light.to_bits().hash(&mut h_gain);
-        self.params.skin_even.to_bits().hash(&mut h_gain);
-        if let Some(la) = self.params.light_angle {
-            la.to_bits().hash(&mut h_gain);
-        }
-        if let Ok(s) = serde_json::to_string(&self.params.strokes) {
-            s.hash(&mut h_gain);
-        }
-        (skin_sig, base_sig, h_gain.finish())
-    }
-
-    /// Mark an interactive slider drag: renders immediately on 768px proxy + 17³ LUT (~3 ms)
-    /// and schedules crisp full-res 33³ settle 80 ms after drag stops.
+    /// Mark an interactive slider change: renders asynchronously on background RenderWorker at
+    /// FULL CRISP preview resolution (zero downscale blur, zero UI-thread stall!).
     pub fn mark_slider_drag(&mut self, dragging: bool) {
         self.dirty = true;
+        self.interactive_drag = dragging;
         if dragging {
-            self.interactive_drag = true;
-            self.settle_deadline = Some(Instant::now() + Duration::from_millis(85));
+            self.is_slider_dragging = true;
+            self.pending_full_settle = true;
         } else {
+            self.is_slider_dragging = false;
+            self.pending_full_settle = false;
+        }
+    }
+
+    /// Synchronize active drag state every frame so:
+    /// - Holding a slider still NEVER triggers a mid-drag stall
+    /// - Releasing a slider IMMEDIATELY triggers crisp 33³ + Detail background settle (0 ms artificial delay!)
+    pub fn sync_slider_drag_state(&mut self, any_dragging: bool) {
+        if any_dragging {
+            self.is_slider_dragging = true;
+        } else if self.is_slider_dragging || self.pending_full_settle {
+            self.is_slider_dragging = false;
+            self.pending_full_settle = false;
             self.interactive_drag = false;
-            self.settle_deadline = None;
+            self.dirty = true;
         }
     }
 
@@ -1698,14 +1534,15 @@ impl RetuszStudioApp {
         }
     }
 
-    /// Ultra-fast Hybrid CPU+GPU interactive preview renderer:
-    /// - During slider drag: 768px proxy + 17³ LUT + 3-level cache + Rayon CPU (no iGPU readback stall!) = ~3-6 ms!
-    /// - After release (settle): full preview + 33³ LUT + Local Masks + Detail + Histogram/Vectorscope + in-place `tex.set(...)`.
-    pub fn rerender(&mut self, ctx: &egui::Context) {
-        let Some(src) = &self.src else { return };
-        let t0 = Instant::now();
+    /// Submit a non-blocking Latest-Wins render job to the background `RenderWorker` (~0.02 ms on UI thread!).
+    /// Renders at FULL CRISP preview resolution always (ZERO 768px blur, ZERO Intel iGPU texture resize!).
+    pub fn dispatch_render(&mut self, ctx: &egui::Context) {
+        let (Some(src), Some(photo)) = (&self.src, &self.photo_ctx) else {
+            self.dirty = false;
+            return;
+        };
 
-        let orient_sig: u64 = ((self.idx as u64) << 8)
+        let orient_sig: u64 = ((self.photo_gen) << 8)
             | ((self.params.rotate_90 as u64 & 3) << 2)
             | ((self.params.flip_h as u64) << 1)
             | (self.params.flip_v as u64);
@@ -1737,445 +1574,44 @@ impl RetuszStudioApp {
             }
         }
 
-        let (skin_sig, base_sig, gain_sig) = self.compute_stage_signatures();
-        let fast_mode = self.interactive_drag && self.proxy.is_some();
-
-        let (rw, rh, mut out) = if fast_mode {
-            let proxy = self.proxy.as_ref().unwrap();
-            let (raw_pw, raw_ph) = (proxy.w, proxy.h);
-            let orient_chg = has_orientation_change(&self.params);
-            let (pw, ph) = if orient_chg && (self.params.rotate_90 % 2 == 1) {
-                (raw_ph, raw_pw)
-            } else {
-                (raw_pw, raw_ph)
-            };
-            let raw_boxes: Vec<FaceBox> = proxy.faces.iter().map(|f| f.box_px).collect();
-            let raw_lms: Vec<Landmarks5> = proxy.faces.iter().map(|f| f.landmarks).collect();
-            let boxes = if orient_chg {
-                transform_faces(
-                    &raw_boxes,
-                    raw_pw,
-                    raw_ph,
-                    self.params.rotate_90,
-                    self.params.flip_h,
-                    self.params.flip_v,
-                )
-            } else {
-                raw_boxes
-            };
-            let lms = if orient_chg {
-                transform_landmarks(
-                    &raw_lms,
-                    raw_pw,
-                    raw_ph,
-                    self.params.rotate_90,
-                    self.params.flip_h,
-                    self.params.flip_v,
-                )
-            } else {
-                raw_lms
-            };
-            let lms_opt = if lms.is_empty() { None } else { Some(lms.as_slice()) };
-
-            if self.proxy_skin_sig != skin_sig || self.proxy_skin.len() != pw * ph {
-                let sk_oriented = if orient_chg {
-                    apply_orientation_scalar(
-                        &proxy.skin_full,
-                        raw_pw,
-                        raw_ph,
-                        self.params.rotate_90,
-                        self.params.flip_h,
-                        self.params.flip_v,
-                    )
-                    .0
-                } else {
-                    proxy.skin_full.clone()
-                };
-                self.proxy_skin = if !self.params.mask_strokes.is_empty() {
-                    let ref_rgb = if orient_chg {
-                        apply_orientation_rgb(
-                            &proxy.rgb8,
-                            raw_pw,
-                            raw_ph,
-                            self.params.rotate_90,
-                            self.params.flip_h,
-                            self.params.flip_v,
-                        )
-                        .0
-                    } else {
-                        proxy.rgb8.clone()
-                    };
-                    apply_mask_strokes(&sk_oriented, pw, ph, &self.params.mask_strokes, Some(&ref_rgb))
-                } else {
-                    sk_oriented
-                };
-                self.proxy_skin_sig = skin_sig;
-            }
-            if self.proxy_base_sig != base_sig
-                || self.proxy_base_dims != (pw, ph)
-                || self.proxy_base_rgb8.len() != pw * ph * 3
-            {
-                let mut oriented = if orient_chg {
-                    apply_orientation_rgb(
-                        &proxy.rgb8,
-                        raw_pw,
-                        raw_ph,
-                        self.params.rotate_90,
-                        self.params.flip_h,
-                        self.params.flip_v,
-                    )
-                    .0
-                } else {
-                    proxy.rgb8.clone()
-                };
-                if has_lens_optics(&self.params) {
-                    oriented = apply_lens_optics_u8(&oriented, pw, ph, &self.params);
-                }
-                let clean = if !self.params.object_removals.is_empty() {
-                    apply_object_removals_u8(&oriented, pw, ph, &self.params.object_removals)
-                } else {
-                    oriented
-                };
-                let mut base = if self.params.db > 1e-3 && !boxes.is_empty() {
-                    dodge_burn_v2(&clean, pw, ph, &self.proxy_skin, &boxes, self.params.db)
-                } else {
-                    clean
-                };
-                if !boxes.is_empty()
-                    && (self.params.blemish > 1e-4 || self.params.under_eye > 1e-4 || self.params.eyes_teeth > 1e-4)
-                {
-                    base = apply_portrait_details_u8(
-                        &base, pw, ph, &self.proxy_skin, &boxes, lms_opt,
-                        self.params.blemish, self.params.eyes_teeth, self.params.under_eye,
-                    );
-                }
-                if !self.params.heal_strokes.is_empty() {
-                    base = apply_heal_strokes_u8(&base, pw, ph, &self.params.heal_strokes);
-                }
-                self.proxy_base_rgb8 = base;
-                self.proxy_base_dims = (pw, ph);
-                self.proxy_base_sig = base_sig;
-            }
-            let depth_oriented = if proxy.depth.len() == raw_pw * raw_ph {
-                if orient_chg {
-                    Some(
-                        apply_orientation_scalar(
-                            &proxy.depth,
-                            raw_pw,
-                            raw_ph,
-                            self.params.rotate_90,
-                            self.params.flip_h,
-                            self.params.flip_v,
-                        )
-                        .0,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let depth_opt = if let Some(ref d) = depth_oriented {
-                Some(d.as_slice())
-            } else if !orient_chg && proxy.depth.len() == pw * ph {
-                Some(proxy.depth.as_slice())
-            } else {
-                None
-            };
-            let has_sg = has_spatial_gain(&self.params, depth_opt.is_some());
-            if self.proxy_gain_sig != gain_sig {
-                self.proxy_gain_rgb = if has_sg {
-                    compute_spatial_gain_rgb(
-                        &self.proxy_base_rgb8, pw, ph, &self.proxy_skin, &self.params, &boxes, lms_opt, depth_opt,
-                    )
-                } else {
-                    Vec::new()
-                };
-                self.proxy_gain_sig = gain_sig;
-            }
-            let (gw, gh) = if has_sg && self.proxy_gain_rgb.len() == pw * ph * 3 { (pw, ph) } else { (0, 0) };
-            let src_stats = self.ref_stats.map(|_| ReferenceStats::from_rgb8(&self.proxy_base_rgb8));
-            let (lut_bg, lut_sk) = build_studio_luts_grid(&self.params, src_stats, self.ref_stats, 17);
-            let frame_opts = StudioFrameOpts {
-                vignette: self.params.vignette,
-                show_clip: self.show_clip,
-                show_mask: self.show_mask_overlay,
-            };
-            // Always run Rayon CPU during drag: ZERO Intel iGPU readback stall -> 3-6 ms!
-            let mut px = render_studio_dual_lut_cpu(
-                &self.proxy_base_rgb8, pw, ph, &lut_bg, &lut_sk, &self.proxy_skin, pw, ph,
-                &self.proxy_gain_rgb, gw, gh, frame_opts,
-            );
-            if has_active_local_masks(&self.params.local_masks) {
-                px = apply_local_masks_u8(&px, pw, ph, &self.params.local_masks);
-            }
-            (pw, ph, px)
-        } else {
-            let (raw_sw, raw_sh) = (src.w, src.h);
-            let orient_chg = has_orientation_change(&self.params);
-            let (sw, sh) = if orient_chg && (self.params.rotate_90 % 2 == 1) {
-                (raw_sh, raw_sw)
-            } else {
-                (raw_sw, raw_sh)
-            };
-            let raw_boxes: Vec<FaceBox> = self.faces.iter().map(|f| f.box_px).collect();
-            let raw_lms: Vec<Landmarks5> = self.faces.iter().map(|f| f.landmarks).collect();
-            let boxes = if orient_chg {
-                transform_faces(
-                    &raw_boxes,
-                    raw_sw,
-                    raw_sh,
-                    self.params.rotate_90,
-                    self.params.flip_h,
-                    self.params.flip_v,
-                )
-            } else {
-                raw_boxes
-            };
-            let lms = if orient_chg {
-                transform_landmarks(
-                    &raw_lms,
-                    raw_sw,
-                    raw_sh,
-                    self.params.rotate_90,
-                    self.params.flip_h,
-                    self.params.flip_v,
-                )
-            } else {
-                raw_lms
-            };
-            let lms_opt = if lms.is_empty() { None } else { Some(lms.as_slice()) };
-
-            let mut skin_changed = false;
-            let mut base_changed = false;
-            let mut gain_changed = false;
-
-            if self.cached_skin_sig != skin_sig || self.cached_skin.len() != sw * sh {
-                let src_rgb = &self.src.as_ref().unwrap().rgb8;
-                let sk_oriented = if orient_chg {
-                    apply_orientation_scalar(
-                        &self.skin_mask_full,
-                        raw_sw,
-                        raw_sh,
-                        self.params.rotate_90,
-                        self.params.flip_h,
-                        self.params.flip_v,
-                    )
-                    .0
-                } else {
-                    self.skin_mask_full.clone()
-                };
-                self.cached_skin = if !self.params.mask_strokes.is_empty() {
-                    let ref_rgb = if orient_chg {
-                        apply_orientation_rgb(
-                            src_rgb,
-                            raw_sw,
-                            raw_sh,
-                            self.params.rotate_90,
-                            self.params.flip_h,
-                            self.params.flip_v,
-                        )
-                        .0
-                    } else {
-                        src_rgb.clone()
-                    };
-                    apply_mask_strokes(&sk_oriented, sw, sh, &self.params.mask_strokes, Some(&ref_rgb))
-                } else {
-                    sk_oriented
-                };
-                self.cached_skin_sig = skin_sig;
-                skin_changed = true;
-            }
-
-            if self.cached_base_sig != base_sig
-                || self.cached_base_dims != (sw, sh)
-                || self.cached_base_rgb8.len() != sw * sh * 3
-            {
-                let src_rgb = &self.src.as_ref().unwrap().rgb8;
-                let mut oriented = if orient_chg {
-                    apply_orientation_rgb(
-                        src_rgb,
-                        raw_sw,
-                        raw_sh,
-                        self.params.rotate_90,
-                        self.params.flip_h,
-                        self.params.flip_v,
-                    )
-                    .0
-                } else {
-                    src_rgb.clone()
-                };
-                if has_lens_optics(&self.params) {
-                    oriented = apply_lens_optics_u8(&oriented, sw, sh, &self.params);
-                }
-                let clean = if !self.params.object_removals.is_empty() {
-                    apply_object_removals_u8(&oriented, sw, sh, &self.params.object_removals)
-                } else {
-                    oriented
-                };
-                let mut base = if self.params.db > 1e-3 && !boxes.is_empty() {
-                    dodge_burn_v2(&clean, sw, sh, &self.cached_skin, &boxes, self.params.db)
-                } else {
-                    clean
-                };
-                if !boxes.is_empty()
-                    && (self.params.blemish > 1e-4 || self.params.under_eye > 1e-4 || self.params.eyes_teeth > 1e-4)
-                {
-                    base = apply_portrait_details_u8(
-                        &base, sw, sh, &self.cached_skin, &boxes, lms_opt,
-                        self.params.blemish, self.params.eyes_teeth, self.params.under_eye,
-                    );
-                }
-                if !self.params.heal_strokes.is_empty() {
-                    base = apply_heal_strokes_u8(&base, sw, sh, &self.params.heal_strokes);
-                }
-                self.cached_base_rgb8 = base;
-                self.cached_base_dims = (sw, sh);
-                self.cached_base_sig = base_sig;
-                base_changed = true;
-            }
-
-            let depth_oriented = if self.depth_map.len() == raw_sw * raw_sh && orient_chg {
-                Some(
-                    apply_orientation_scalar(
-                        &self.depth_map,
-                        raw_sw,
-                        raw_sh,
-                        self.params.rotate_90,
-                        self.params.flip_h,
-                        self.params.flip_v,
-                    )
-                    .0,
-                )
-            } else {
-                None
-            };
-            let depth_opt = if let Some(ref d) = depth_oriented {
-                Some(d.as_slice())
-            } else if !orient_chg && self.depth_map.len() == sw * sh {
-                Some(self.depth_map.as_slice())
-            } else {
-                None
-            };
-            let has_sg = has_spatial_gain(&self.params, depth_opt.is_some());
-            if self.cached_gain_sig != gain_sig {
-                self.cached_gain_rgb = if has_sg {
-                    compute_spatial_gain_rgb(
-                        &self.cached_base_rgb8, sw, sh, &self.cached_skin, &self.params, &boxes, lms_opt, depth_opt,
-                    )
-                } else {
-                    Vec::new()
-                };
-                self.cached_gain_sig = gain_sig;
-                gain_changed = true;
-            }
-            let (gw, gh) = if has_sg && self.cached_gain_rgb.len() == sw * sh * 3 { (sw, sh) } else { (0, 0) };
-
-            let src_stats = self.ref_stats.map(|_| ReferenceStats::from_rgb8(&self.cached_base_rgb8));
-            let (lut_bg, lut_sk) = build_studio_luts_grid(&self.params, src_stats, self.ref_stats, 33);
-
-            let frame_opts = StudioFrameOpts {
-                vignette: self.params.vignette,
-                show_clip: self.show_clip,
-                show_mask: self.show_mask_overlay,
-            };
-
-            let use_wgpu_compute = self.settings.device == "gpu" && self.gpu.is_some();
-            let mut px = if use_wgpu_compute {
-                let gpu = self.gpu.as_ref().unwrap();
-                let can_reuse = self.gpu_session.as_ref().is_some_and(|s| {
-                    s.w == sw && s.h == sh && s.mask_w == sw && s.mask_h == sh && s.gain_w == gw && s.gain_h == gh
-                });
-                if can_reuse {
-                    let s = self.gpu_session.as_ref().unwrap();
-                    if base_changed {
-                        s.update_source_same_size(&self.cached_base_rgb8);
-                    }
-                    if skin_changed || gain_changed {
-                        s.update_spatial_same_size(
-                            if skin_changed { Some(&self.cached_skin) } else { None },
-                            if gain_changed && has_sg { Some(&self.cached_gain_rgb) } else { None },
-                        );
-                    }
-                    s.update_luts(&lut_bg, &lut_sk);
-                    s.dispatch(frame_opts)
-                } else {
-                    let s = gpu.create_session(
-                        &self.cached_base_rgb8, sw, sh, &lut_bg, &lut_sk, &self.cached_skin, sw, sh,
-                        &self.cached_gain_rgb, gw, gh,
-                    );
-                    let out_gpu = s.dispatch(frame_opts);
-                    self.gpu_session = Some(s);
-                    out_gpu
-                }
-            } else {
-                render_studio_dual_lut_cpu(
-                    &self.cached_base_rgb8, sw, sh, &lut_bg, &lut_sk, &self.cached_skin, sw, sh,
-                    &self.cached_gain_rgb, gw, gh, frame_opts,
-                )
-            };
-
-            if has_active_local_masks(&self.params.local_masks) {
-                px = apply_local_masks_u8(&px, sw, sh, &self.params.local_masks);
-            }
-
-            if self.params.denoise > 1e-4
-                || self.params.texture.abs() > 1e-4
-                || self.params.sharpen_amount > 1e-4
-                || self.params.grain > 1e-4
-            {
-                px = retusz_core::detail::apply_detail_u8(
-                    &px, sw, sh, Some(&self.cached_skin), self.params.sharpen_amount, &self.params.sharpen_mode,
-                    self.params.texture, self.params.denoise, self.params.grain,
-                );
-            }
-
-            // Full histogram & OKLCh 52° skin vectorscope on full-res settle
-            self.histo = compute_histogram(&px);
-            self.skin_vectorscope.clear();
-            let step = ((sw * sh) / 500).max(1);
-            let mut i = 0usize;
-            while i < sw * sh {
-                if self.cached_skin.get(i).copied().unwrap_or(0.0) > 0.35 || boxes.is_empty() {
-                    let lin = retusz_core::color::srgb_to_lin([
-                        px[i * 3] as f32 / 255.0,
-                        px[i * 3 + 1] as f32 / 255.0,
-                        px[i * 3 + 2] as f32 / 255.0,
-                    ]);
-                    let ok = retusz_core::tone::lin_to_oklab(lin);
-                    self.skin_vectorscope.push((ok[1], ok[2]));
-                }
-                i += step;
-            }
-            (sw, sh, px)
+        self.render_gen = self.render_gen.wrapping_add(1).max(1);
+        let job = RenderJob {
+            gen_id: self.render_gen,
+            photo: Arc::clone(photo),
+            params: self.params.clone(),
+            ref_stats: self.ref_stats,
+            show_clip: self.show_clip,
+            show_mask: self.show_mask_overlay,
+            selected_mask_idx: self.selected_mask_idx,
+            show_local_mask_overlay: self.show_local_mask_overlay,
+            local_masks_tool_active: self.active_tool == LocalTool::LocalMasks,
+            interactive: self.interactive_drag,
+            device_mode: self.settings.device.clone(),
         };
-
-        if fast_mode {
-            // Ultra-fast subsampled histogram during drag
-            self.histo = compute_histogram(&out);
-        }
-
-        // Optional translucent crimson rubylith preview for active Local Adjustment Mask (`Maski L`)
-        if self.active_tool == LocalTool::LocalMasks && self.show_local_mask_overlay {
-            if let Some(mask) = self
-                .selected_mask_idx
-                .and_then(|i| self.params.local_masks.get(i))
-            {
-                apply_mask_rubylith_u8(&mut out, rw, rh, mask);
-            }
-        }
-
-        self.res_rgb8 = out;
-        self.res_w = rw;
-        self.res_h = rh;
-        let cimg = egui::ColorImage::from_rgb([rw, rh], &self.res_rgb8);
-        if let Some(ref mut tex) = self.tex_res {
-            tex.set(cimg, egui::TextureOptions::LINEAR);
-        } else {
-            self.tex_res = Some(ctx.load_texture("res_tex", cimg, egui::TextureOptions::LINEAR));
-        }
-        self.last_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.worker.submit(job);
         self.dirty = false;
+    }
+
+    /// Drain finished frames from `RenderWorker` and upload the latest `ColorImage` in-place via `tex.set(...)`.
+    pub fn poll_render_results(&mut self, ctx: &egui::Context) {
+        if let Some(res) = self.worker.drain_latest() {
+            if res.photo_gen != self.photo_gen {
+                return;
+            }
+            self.res_w = res.w;
+            self.res_h = res.h;
+            if let Some(ref mut tex) = self.tex_res {
+                tex.set(res.image, egui::TextureOptions::LINEAR);
+            } else {
+                self.tex_res = Some(ctx.load_texture("res_tex", res.image, egui::TextureOptions::LINEAR));
+            }
+            self.histo = res.histo;
+            if let Some(vs) = res.vectorscope {
+                self.skin_vectorscope = vs;
+            }
+            self.last_render_ms = res.render_ms;
+            self.applied_gen = res.gen_id;
+        }
     }
 
     /// True 16-bit full-resolution export of a single photo or the entire series (parallel Rayon).

@@ -248,9 +248,139 @@ pub fn relight_gain(
     gain
 }
 
+/// Precompute person-only depth (`d_person`) and halo-free guided micro-contrast base (`l_base`)
+/// from an already RGB-guided `fg_ref` mask. Cached in `RelightPrepCache` so dragging Plastyka 3D,
+/// Light X/Y, or BG Exposure runs in < 2 ms with ZERO box/guided filters!
+pub fn relight_prepare_fields(
+    depth: &[f32],
+    fg_ref: &[f32],
+    l_star: &[f32],
+    w: usize,
+    h: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = w * h;
+    let r_norm = (w.max(h) / 45).max(2);
+    let r_clar = (w.max(h) / 60).max(2);
+    let (d_person, l_base) = rayon::join(
+        || {
+            let dfg: Vec<f32> = depth.iter().zip(fg_ref.iter()).map(|(&d, &f)| d * f).collect();
+            let (d_num, d_den) = rayon::join(
+                || box_filter(&dfg, w, h, r_norm),
+                || box_filter(fg_ref, w, h, r_norm),
+            );
+            let mut dp = vec![0.0f32; n];
+            for i in 0..n {
+                dp[i] = d_num[i] / (d_den[i] + 1e-4);
+            }
+            dp
+        },
+        || guided_filter(l_star, l_star, w, h, r_clar, 36.0),
+    );
+    (d_person, l_base)
+}
+
+/// Instant (< 2 ms) 2-axis Plastyka 3D + 3D background separation using precomputed `(fg_ref, d_person, l_star, l_base)`.
+/// Performs ZERO box filters and ZERO guided filters on slider drags!
+#[allow(clippy::too_many_arguments)]
+pub fn relight_gain_from_prepared(
+    fg_ref: &[f32],
+    d_person: &[f32],
+    l_star: &[f32],
+    l_base: &[f32],
+    w: usize,
+    h: usize,
+    strength: f32,
+    light_x: f32,
+    light_y: f32,
+    bg_exposure: f32,
+) -> Vec<f32> {
+    use rayon::prelude::*;
+    let n = w * h;
+    if (strength <= 1e-3 && bg_exposure.abs() <= 1e-3) || n == 0 {
+        return vec![0.0f32; n];
+    }
+
+    let mut gain = if strength > 1e-3 {
+        let mag = light_x.hypot(light_y);
+        let angle_deg = if mag > 1e-3 {
+            (-light_y).atan2(light_x).to_degrees().rem_euclid(360.0)
+        } else {
+            120.0
+        };
+        let rad = angle_deg.to_radians();
+        let lx = rad.cos() * 0.68;
+        let ly = -rad.sin() * 0.68;
+        let lz = (1.0 - lx * lx - ly * ly).max(0.1).sqrt();
+        let k_grad = 8.0 * (w.max(h) as f32) / 180.0;
+
+        let mut shade = vec![0.0f32; n];
+        shade
+            .par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(y, sh_row)| {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                let row = y * w;
+                for x in 0..w {
+                    let f_here = fg_ref[row + x];
+                    if f_here <= 1e-3 {
+                        continue;
+                    }
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let gx = 0.5 * (d_person[row + xp] - d_person[row + xm]) * k_grad * f_here;
+                    let gy = 0.5 * (d_person[yp * w + x] - d_person[ym * w + x]) * k_grad * f_here;
+                    let inv_len = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                    let nx = -gx * inv_len;
+                    let ny = -gy * inv_len;
+                    let nz = inv_len;
+                    sh_row[x] = (nx * lx + ny * ly + nz * lz) - lz;
+                }
+            });
+
+        let mut w_sum = 0.0f64;
+        let mut s_sum = 0.0f64;
+        for i in 0..n {
+            let f = fg_ref[i] as f64;
+            w_sum += f;
+            s_sum += (shade[i] as f64) * f;
+        }
+        let mean_s = if w_sum > 10.0 {
+            (s_sum / w_sum) as f32
+        } else {
+            0.0
+        };
+
+        let mut g = vec![0.0f32; n];
+        g.par_iter_mut().enumerate().for_each(|(i, dst)| {
+            let f = fg_ref[i];
+            if f <= 1e-3 {
+                return;
+            }
+            let taper = f * f * (3.0 - 2.0 * f);
+            let l = l_star[i].max(25.0);
+            let clar = (l_star[i] - l_base[i]).clamp(-6.0, 6.0) / l;
+            let sh = shade[i] - mean_s;
+            *dst = (strength * taper * (0.42 * sh + 0.16 * clar)).clamp(-0.28, 0.32);
+        });
+        g
+    } else {
+        vec![0.0f32; n]
+    };
+
+    if bg_exposure.abs() > 1e-3 {
+        let bg_scale = 2.0_f32.powf(bg_exposure.clamp(-1.0, 1.0) * 0.85) - 1.0;
+        gain.par_iter_mut().enumerate().for_each(|(i, g)| {
+            let bg_w = (1.0 - fg_ref[i]).clamp(0.0, 1.0);
+            let smooth_bg = bg_w * bg_w * (3.0 - 2.0 * bg_w);
+            *g = (*g + bg_scale * smooth_bg).clamp(-0.65, 0.75);
+        });
+    }
+    gain
+}
+
 /// 2-axis Plastyka 3D (`light_x`, `light_y` in `-1..1`) + 3D background separation (`bg_exposure` in `-1..1`).
-/// When `light_x == 0 && light_y == 0`, falls back to a soft overhead studio key vector `(0.0, -0.45, 0.89)`.
-/// `bg_exposure` smoothly darkens or lifts only the background (`1 - fg_ref`), keeping the subject untouched.
+/// Refines `fg` ONCE (not twice!) and computes shading + background separation in parallel.
 #[allow(clippy::too_many_arguments)]
 pub fn relight_gain_2axis(
     depth: &[f32],
@@ -275,27 +405,18 @@ pub fn relight_gain_2axis(
         let l01: Vec<f32> = l_star.iter().map(|&v| v / 100.0).collect();
         guided_filter(&l01, fg, w, h, r_snap, 1e-3)
     };
-
-    let mut gain = if strength > 1e-3 {
-        let mag = light_x.hypot(light_y);
-        let angle_deg = if mag > 1e-3 {
-            (-light_y).atan2(light_x).to_degrees().rem_euclid(360.0)
-        } else {
-            120.0
-        };
-        relight_gain(depth, &fg_ref, l_star, rgb01, w, h, strength, angle_deg)
-    } else {
-        vec![0.0f32; n]
-    };
-
-    if bg_exposure.abs() > 1e-3 {
-        let bg_scale = 2.0_f32.powf(bg_exposure.clamp(-1.0, 1.0) * 0.85) - 1.0;
-        for i in 0..n {
-            let bg_w = (1.0 - fg_ref[i]).clamp(0.0, 1.0);
-            let smooth_bg = bg_w * bg_w * (3.0 - 2.0 * bg_w);
-            gain[i] = (gain[i] + bg_scale * smooth_bg).clamp(-0.65, 0.75);
-        }
-    }
-    gain
+    let (d_person, l_base) = relight_prepare_fields(depth, &fg_ref, l_star, w, h);
+    relight_gain_from_prepared(
+        &fg_ref,
+        &d_person,
+        l_star,
+        &l_base,
+        w,
+        h,
+        strength,
+        light_x,
+        light_y,
+        bg_exposure,
+    )
 }
 

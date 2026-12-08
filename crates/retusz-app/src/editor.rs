@@ -11,9 +11,8 @@
 
 use crate::state::{CanvasView, LocalTool, ObjectSelectKind, RetuszStudioApp};
 use crate::theme::{
-    accordion_header_ex, studio_slider, studio_slider_styled, RailStyle, SliderFmt, ACCENT_GOLD,
-    ACCENT_TEAL, BG_CANVAS, BG_CARD, BORDER_SUBTLE, FLAG_PICK, FLAG_REJECT, TEXT_MUTED,
-    TEXT_PRIMARY,
+    accordion_header_ex, studio_slider_styled, RailStyle, SliderFmt, ACCENT_GOLD, ACCENT_TEAL,
+    BG_CANVAS, BG_CARD, BORDER_SUBTLE, FLAG_PICK, FLAG_REJECT, TEXT_MUTED, TEXT_PRIMARY,
 };
 use eframe::egui;
 use retusz_core::curve::{curve_preset_points, eval_spline, sanitize_points};
@@ -21,7 +20,11 @@ use retusz_core::inpaint::{InpaintMode, ObjectShape};
 use retusz_core::masks::MaskKind;
 use retusz_core::tone::HSL_CHANNELS;
 
-fn draw_left_presets_panel(app: &mut RetuszStudioApp, ctx: &egui::Context) {
+fn draw_left_presets_panel(
+    app: &mut RetuszStudioApp,
+    ctx: &egui::Context,
+    frame_any_dragging: &mut bool,
+) {
     if !app.show_left_panel || app.focus_mode {
         return;
     }
@@ -72,6 +75,7 @@ fn draw_left_presets_panel(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                 SliderFmt::UnsignedPct,
                 RailStyle::Neutral,
             );
+            *frame_any_dragging |= r.dragging;
             if r.changed {
                 app.update_preset_amount(amt, r.dragging);
             }
@@ -530,7 +534,11 @@ fn draw_histogram_and_vectorscope(app: &mut RetuszStudioApp, ui: &mut egui::Ui) 
     });
 }
 
-fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
+fn draw_local_tools_drawer(
+    app: &mut RetuszStudioApp,
+    ui: &mut egui::Ui,
+    frame_any_dragging: &mut bool,
+) {
     let mask_lbl = if app.params.local_masks.is_empty() {
         "◐ Maski L".to_string()
     } else {
@@ -589,9 +597,10 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
                     }
                 });
                 let mut ang = app.params.angle;
-                let (ch, cm) = studio_slider(ui, "Prostowanie", &mut ang, -45.0..=45.0, 0.0, SliderFmt::Degrees);
-                if ch { app.params.angle = ang; app.dirty = true; }
-                if cm { app.record_history("Prostowanie kadru"); }
+                let r = studio_slider_styled(ui, "Prostowanie", &mut ang, -45.0..=45.0, 0.0, SliderFmt::Degrees, RailStyle::Neutral);
+                *frame_any_dragging |= r.dragging;
+                if r.changed { app.params.angle = ang; app.mark_slider_drag(r.dragging); }
+                if r.committed { app.record_history("Prostowanie kadru"); }
                 if ui.small_button("Reset kadru").clicked() {
                     app.params.crop = None;
                     app.params.angle = 0.0;
@@ -832,6 +841,7 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
                                     m_dragging |= r.dragging;
                                     m_commit |= r.committed;
                                 }
+                                *frame_any_dragging |= m_dragging;
                                 if m_changed {
                                     app.mark_slider_drag(m_dragging);
                                 }
@@ -862,8 +872,10 @@ fn draw_local_tools_drawer(app: &mut RetuszStudioApp, ui: &mut egui::Ui) {
 }
 
 pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
+    let mut frame_any_dragging = false;
+
     // ═══ LEFT COLLAPSIBLE PRESETS & HISTORY PANEL (`F7`) ═══
-    draw_left_presets_panel(app, ctx);
+    draw_left_presets_panel(app, ctx, &mut frame_any_dragging);
 
     // ═══ BOTTOM FILMSTRIP CAROUSEL (`F6`) with REAL ASYNC THUMBNAIL PREVIEWS ═══
     if app.show_filmstrip && !app.focus_mode && !app.photos.is_empty() {
@@ -1001,8 +1013,8 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     draw_histogram_and_vectorscope(app, ui);
                     ui.add_space(5.0);
 
-                    // Local Tools Drawer (C / Q / O / K / W / M)
-                    draw_local_tools_drawer(app, ui);
+                    // Local Tools Drawer (C / Q / O / K / W / M / L)
+                    draw_local_tools_drawer(app, ui, &mut frame_any_dragging);
                     ui.add_space(5.0);
 
                     // Quick AI Action Bar (Auto Ton AI · Auto WB · WB→seria)
@@ -1305,6 +1317,7 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     drop(run_sl);
                     any_changed |= curve_changed;
                     any_dragging |= curve_dragging;
+                    frame_any_dragging |= any_dragging;
                     if commit_label.is_none() {
                         commit_label = curve_commit;
                     }
@@ -1866,4 +1879,7 @@ pub fn draw_editor(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                 }
             }
         });
+
+    frame_any_dragging |= app.mask_drag_handle.is_some();
+    app.sync_slider_drag_state(frame_any_dragging);
 }

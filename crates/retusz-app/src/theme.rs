@@ -163,25 +163,37 @@ pub fn studio_slider_styled(
         let rw = (x1 - x0).max(1.0);
         let cy = rect.center().y;
 
+        let is_dragged = resp.dragged();
+        dragging = is_dragged;
+
         if resp.double_clicked() || lbl.double_clicked() {
             *val = default;
             changed = true;
             committed = true;
-        } else if resp.dragged() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            dragging = false;
+        } else if is_dragged || resp.drag_started() || resp.clicked() {
+            let fine = ui.input(|i| i.modifiers.shift);
+            if fine && is_dragged {
+                let dx = resp.drag_delta().x;
+                if dx.abs() > 0.0 {
+                    let nv = (*val + (dx / rw) * span * 0.25).clamp(min_v, max_v);
+                    if (nv - *val).abs() > 1e-5 {
+                        *val = nv;
+                        changed = true;
+                    }
+                }
+            } else if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - x0) / rw).clamp(0.0, 1.0);
                 let nv = min_v + t * span;
                 if (nv - *val).abs() > 1e-5 {
                     *val = nv;
                     changed = true;
                 }
-                if resp.dragged() {
-                    dragging = true;
-                }
             }
         }
         if resp.drag_stopped() {
             committed = true;
+            dragging = false;
         }
 
         let painter = ui.painter_at(rect.expand(2.0));
@@ -315,6 +327,7 @@ pub fn studio_slider_styled(
 }
 
 /// Convenience neutral-rail slider wrapper.
+#[allow(dead_code)]
 pub fn studio_slider(
     ui: &mut egui::Ui,
     label: &str,

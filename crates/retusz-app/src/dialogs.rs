@@ -95,7 +95,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
     // 2. Ustawienia — w tym podwójny silnik Hybrydowy CPU + GPU (zoptymalizowany pod Intel iGPU!)
     if app.show_settings_dialog {
         let mut open = app.show_settings_dialog;
-        egui::Window::new("Ustawienia — Retusz 1.2")
+        egui::Window::new("Ustawienia — Retusz 1.3")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -161,7 +161,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     .clicked()
                 {
                     let _ = app.settings.save();
-                    app.status = "Zapisano ustawienia Retusz 1.2".into();
+                    app.status = "Zapisano ustawienia Retusz 1.3".into();
                     app.show_settings_dialog = false;
                 }
             });
@@ -221,7 +221,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
     // 4. Pomoc i skróty klawiszowe (?)
     if app.show_help_dialog {
         let mut open = app.show_help_dialog;
-        egui::Window::new("Skróty klawiszowe — Retusz 1.2")
+        egui::Window::new("Skróty klawiszowe — Retusz 1.3")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

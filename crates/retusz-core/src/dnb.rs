@@ -147,29 +147,43 @@ pub fn skin_mask(rgb8: &[u8], w: usize, h: usize, faces: &[FaceBox]) -> Vec<f32>
 }
 
 /// Weighted Guided Filter (He et al. 2010 with skin weights `w_s` in both box passes)
-/// for Dodge & Burn v2 base layer estimation.
+/// for Dodge & Burn v2 base layer estimation (parallelized via `rayon::join`).
 pub fn weighted_guided(l_star: &[f32], w_s: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
     let n = w * h;
     let ws: Vec<f32> = w_s.iter().map(|&v| v.max(1e-4)).collect();
-    let mw = box_filter(&ws, w, h, r);
-    let wmean = |x: &[f32]| -> Vec<f32> {
+    let wmean = |x: &[f32], mw: &[f32]| -> Vec<f32> {
         let wx: Vec<f32> = x.iter().zip(ws.iter()).map(|(&a, &b)| a * b).collect();
         let mwx = box_filter(&wx, w, h, r);
         mwx.iter().zip(mw.iter()).map(|(&num, &den)| num / den.max(1e-6)).collect()
     };
-    let ml = wmean(l_star);
-    let l2: Vec<f32> = l_star.iter().map(|&v| v * v).collect();
-    let ml2 = wmean(&l2);
+
+    let (mw, (mwl, mwl2)) = rayon::join(
+        || box_filter(&ws, w, h, r),
+        || {
+            let mut wl = vec![0.0f32; n];
+            let mut wl2 = vec![0.0f32; n];
+            for i in 0..n {
+                let l = l_star[i];
+                let wi = ws[i];
+                wl[i] = l * wi;
+                wl2[i] = l * l * wi;
+            }
+            rayon::join(|| box_filter(&wl, w, h, r), || box_filter(&wl2, w, h, r))
+        },
+    );
+
     let mut a = vec![0.0f32; n];
     let mut b = vec![0.0f32; n];
     for i in 0..n {
-        let var = (ml2[i] - ml[i] * ml[i]).max(0.0);
+        let den = mw[i].max(1e-6);
+        let ml = mwl[i] / den;
+        let ml2 = mwl2[i] / den;
+        let var = (ml2 - ml * ml).max(0.0);
         let ai = var / (var + eps);
         a[i] = ai;
-        b[i] = (1.0 - ai) * ml[i];
+        b[i] = (1.0 - ai) * ml;
     }
-    let ma = wmean(&a);
-    let mb = wmean(&b);
+    let (ma, mb) = rayon::join(|| wmean(&a, &mw), || wmean(&b, &mw));
     let mut out = vec![0.0f32; n];
     for i in 0..n {
         out[i] = ma[i] * l_star[i] + mb[i];
@@ -192,15 +206,28 @@ pub fn dodge_burn_v2(
         return rgb8.to_vec();
     }
     let n = w * h;
-    let mut l_star = vec![0.0f32; n];
-    for i in 0..n {
-        let rgb = [
-            rgb8[i * 3] as f32 / 255.0,
-            rgb8[i * 3 + 1] as f32 / 255.0,
-            rgb8[i * 3 + 2] as f32 / 255.0,
-        ];
-        l_star[i] = rgb01_to_lab(rgb)[0];
+    // Precompute 256-entry sRGB -> linear LUT (eliminates 3x powf(2.4) per pixel!)
+    let mut srgb_lut = [0.0f32; 256];
+    for i in 0..256 {
+        srgb_lut[i] = crate::color::srgb_to_lin_scalar(i as f32 / 255.0);
     }
+    let mut l_star = vec![0.0f32; n];
+    l_star
+        .par_iter_mut()
+        .zip(rgb8.par_chunks_exact(3))
+        .for_each(|(dst, px)| {
+            let r = srgb_lut[px[0] as usize];
+            let g = srgb_lut[px[1] as usize];
+            let b = srgb_lut[px[2] as usize];
+            // CIE Y (D65) -> L* directly without full XYZ->a*b* overhead
+            let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+            let fy = if y > 0.008856452 {
+                y.cbrt()
+            } else {
+                7.787037 * y + 16.0 / 116.0
+            };
+            *dst = 116.0 * fy - 16.0;
+        });
 
     let fw = faces.iter().map(|f| f[2]).fold(80.0f32, f32::max);
     let r_fine = (fw / 85.0).round().max(1.0) as usize;
