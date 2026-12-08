@@ -237,3 +237,92 @@ fn test_selective_copy_groups_and_sidecar_roundtrip() {
     assert_eq!(back.object_removals.len(), 1);
     assert_eq!(back.object_removals[0].seed, 5);
 }
+
+#[test]
+fn test_python_v094_database_and_reference_compatibility() {
+    let dir = std::env::temp_dir().join(format!("retusz_pydb_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Exact Python v0.9.4 settings.json format (with string export.sharpen, export.profile, format="png")
+    let py_settings = r#"{
+      "jpg_quality": 96,
+      "output_subfolder": "Retusz",
+      "preview_side": 1600,
+      "device": "ocl",
+      "raw_profile": "studio",
+      "window_mode": "maximized",
+      "last_folder": "/tmp/sesja_slubna",
+      "recent_folders": ["/tmp/sesja_slubna", "/tmp/portrety"],
+      "export": {
+        "format": "png",
+        "quality": 96,
+        "subsampling": "4:4:4",
+        "profile": "p3",
+        "sharpen": "screen",
+        "long_edge": 2048
+      }
+    }"#;
+    let s = retusz_core::settings::Settings::from_json_str_tolerant(py_settings);
+    assert_eq!(s.last_folder, "/tmp/sesja_slubna");
+    assert_eq!(s.recent_folders.len(), 2);
+    assert_eq!(s.device, "hybrid"); // legacy "ocl" maps cleanly to Intel-iGPU-friendly Hybrid CPU+GPU
+    assert_eq!(s.raw_profile, "studio");
+    assert_eq!(s.export.color_space, "p3");
+    assert_eq!(s.export.long_edge, 2048);
+
+    // 2. Exact Python v0.9.4 retusz-seria.json + per-photo *.retusz.json with individual references & __none__
+    let ref_ser = dir.join("wzorzec_seria.jpg");
+    let ref_ind = dir.join("wzorzec_cieply.jpg");
+    let p1 = dir.join("foto_01.jpg");
+    let p2 = dir.join("foto_02.jpg");
+    let p3 = dir.join("foto_03.jpg");
+    for f in [&ref_ser, &ref_ind, &p1, &p2, &p3] {
+        std::fs::write(f, b"stub").unwrap();
+    }
+    let py_series = r#"{
+      "version": 1,
+      "app": "Retusz",
+      "reference": "wzorzec_seria.jpg",
+      "ref_colorchecker": false,
+      "reference_bank": ["wzorzec_seria.jpg", "wzorzec_cieply.jpg"],
+      "params": {
+        "exposure": 0.25,
+        "db": 0.35,
+        "crop": null,
+        "light_angle": null,
+        "hsl_hue": [0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      }
+    }"#;
+    std::fs::write(dir.join("retusz-seria.json"), py_series).unwrap();
+
+    // foto_02 has individual reference wzorzec_cieply.jpg; foto_03 has "__none__" (standalone)
+    let py_ov2 = r#"{
+      "version": 1, "app": "Retusz", "photo": "foto_02.jpg",
+      "params": { "exposure": 0.5, "reference_path": "wzorzec_cieply.jpg", "rating": 4, "flag": 1 }
+    }"#;
+    let py_ov3 = r#"{
+      "version": 1, "app": "Retusz", "photo": "foto_03.jpg",
+      "params": { "exposure": -0.2, "reference_path": "__none__", "rating": null, "flag": 0 }
+    }"#;
+    std::fs::write(dir.join("foto_02.jpg.retusz.json"), py_ov2).unwrap();
+    std::fs::write(dir.join("foto_03.jpg.retusz.json"), py_ov3).unwrap();
+
+    let ser = retusz_core::sidecar::Series::load(&dir);
+    assert_eq!(ser.reference.as_deref(), Some(ref_ser.as_path()));
+    assert_eq!(ser.reference_bank.len(), 2);
+    assert!((ser.params.exposure - 0.25).abs() < 1e-4);
+
+    // Verify effective reference resolution for all 3 photos!
+    let (r1, _) = ser.effective_reference_for(&p1, None);
+    let (r2, _) = ser.effective_reference_for(&p2, None);
+    let (r3, _) = ser.effective_reference_for(&p3, None);
+    assert_eq!(r1.as_deref(), Some(ref_ser.as_path()));
+    assert_eq!(r2.as_deref(), Some(ref_ind.as_path()));
+    assert_eq!(r3, None);
+    assert_eq!(ser.params_for(&p2).rating, 4);
+    assert_eq!(ser.params_for(&p3).rating, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

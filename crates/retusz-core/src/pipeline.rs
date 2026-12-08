@@ -68,8 +68,9 @@ fn bake_single_lut(
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
     is_skin: bool,
+    grid_n: usize,
 ) -> Lut3D {
-    let mut lut = Lut3D::identity(33);
+    let mut lut = Lut3D::identity(grid_n);
     let cc_lut = params.cc_measured.as_ref().map(|meas| {
         calibrate_from_patches(meas, None, [[0.0; 2]; 24], 4.0).lut
     });
@@ -122,15 +123,34 @@ fn bake_single_lut(
     lut
 }
 
+/// Build dual `grid_n^3` 3D LUTs (`17` for ultra-fast interactive dragging, `33` for full quality).
+pub fn build_studio_luts_grid(
+    params: &Params,
+    src_stats: Option<ReferenceStats>,
+    ref_stats: Option<ReferenceStats>,
+    grid_n: usize,
+) -> (Lut3D, Lut3D) {
+    let n = grid_n.clamp(9, 33);
+    let lut_bg = bake_single_lut(params, src_stats, ref_stats, false, n);
+    let needs_skin_lut = params.skin_fill.abs() > 1e-4
+        || params.skin_cast > 1e-4
+        || params.skin_hue.abs() > 1e-4
+        || (src_stats.is_some() && ref_stats.is_some() && (params.skin - 1.0).abs() > 1e-4);
+    let lut_sk = if needs_skin_lut {
+        bake_single_lut(params, src_stats, ref_stats, true, n)
+    } else {
+        lut_bg.clone()
+    };
+    (lut_bg, lut_sk)
+}
+
 /// Build dual 33^3 3D LUTs `(lut_bg, lut_sk)` mixed via the guided skin mask.
 pub fn build_studio_luts(
     params: &Params,
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
 ) -> (Lut3D, Lut3D) {
-    let lut_bg = bake_single_lut(params, src_stats, ref_stats, false);
-    let lut_sk = bake_single_lut(params, src_stats, ref_stats, true);
-    (lut_bg, lut_sk)
+    build_studio_luts_grid(params, src_stats, ref_stats, 33)
 }
 
 /// Build the primary background 33^3 3D LUT (backwards-compatible helper).
@@ -139,7 +159,7 @@ pub fn build_studio_lut(
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
 ) -> Lut3D {
-    bake_single_lut(params, src_stats, ref_stats, false)
+    bake_single_lut(params, src_stats, ref_stats, false, 33)
 }
 
 #[inline]
