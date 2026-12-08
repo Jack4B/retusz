@@ -1,8 +1,8 @@
-//! Studio modal dialogs (`Eksportuj jako…`, `Ustawienia`, `Skróty i Pomoc`).
+//! Studio modal dialogs (`Eksportuj jako…`, `Ustawienia`, `Kopiuj wybrane…`, `Skróty i Pomoc`).
 //! Author: Jack4B.
 
 use crate::state::RetuszStudioApp;
-use crate::theme::{ACCENT_GOLD, TEXT_MUTED};
+use crate::theme::{ACCENT_GOLD, ACCENT_TEAL, TEXT_MUTED};
 use eframe::egui;
 use retusz_core::export::ExportFormat;
 
@@ -14,7 +14,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(440.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Format:");
@@ -63,7 +63,10 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     ui.label("Przyrostek nazwy:");
                     ui.text_edit_singleline(&mut app.export_opts.suffix);
                 });
-                ui.checkbox(&mut app.export_all_series, format!("Eksportuj całą serię ({} zdjęć · wielowątkowo Rayon)", app.photos.len()));
+                ui.checkbox(
+                    &mut app.export_all_series,
+                    format!("Eksportuj całą serię ({} zdjęć · wielowątkowo Rayon)", app.photos.len()),
+                );
                 ui.label(
                     egui::RichText::new("Oryginały pozostają w 100% tylko do odczytu. TIFF 16-bit i PNG 16-bit działają bez kwantyzacji 8-bit.")
                         .size(11.0)
@@ -71,7 +74,13 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("Eksportuj teraz").strong().color(egui::Color32::BLACK)).fill(ACCENT_GOLD)).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Eksportuj teraz").strong().color(egui::Color32::BLACK))
+                                .fill(ACCENT_GOLD),
+                        )
+                        .clicked()
+                    {
                         app.execute_export();
                         app.show_export_dialog = false;
                     }
@@ -83,15 +92,32 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
         app.show_export_dialog &= open;
     }
 
-    // 2. Ustawienia
+    // 2. Ustawienia — w tym podwójny silnik Hybrydowy CPU + GPU (zoptymalizowany pod Intel iGPU!)
     if app.show_settings_dialog {
         let mut open = app.show_settings_dialog;
-        egui::Window::new("Ustawienia — Retusz 1.0")
+        egui::Window::new("Ustawienia — Retusz 1.1")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(440.0)
+            .default_width(470.0)
             .show(ctx, |ui| {
+                ui.strong("Silnik obliczeniowy (CPU + GPU)");
+                for (key, lbl) in [
+                    ("hybrid", "Hybrydowy CPU (Rayon) + GPU (ekran) — ZALECANY dla Intel iGPU"),
+                    ("gpu", "GPU Compute (wgpu DX12/Vulkan) — dla mocnych kart NVIDIA / AMD"),
+                    ("cpu", "Tylko CPU (Rayon SIMD)"),
+                ] {
+                    if ui.radio_value(&mut app.settings.device, key.to_string(), lbl).clicked() {
+                        app.dirty = true;
+                    }
+                }
+                ui.label(
+                    egui::RichText::new(format!("Wykryty sprzęt: {}", app.gpu_label))
+                        .size(11.2)
+                        .color(ACCENT_TEAL),
+                );
+                ui.separator();
+
                 ui.strong("Okno przy starcie");
                 for (key, lbl) in [
                     ("maximized", "Zmaksymalizowane (cały ekran z paskiem zadań)"),
@@ -104,6 +130,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     }
                 }
                 ui.separator();
+
                 ui.strong("Profil wywoływania RAW (Studio RAW 16-bit)");
                 for (key, lbl) in [
                     ("camera", "Profil aparatu (ISP + odzysk świateł)"),
@@ -113,6 +140,7 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     ui.radio_value(&mut app.settings.raw_profile, key.to_string(), lbl);
                 }
                 ui.separator();
+
                 ui.horizontal(|ui| {
                     ui.label("Rozmiar podglądu (px):");
                     let mut side = app.settings.preview_side as i32;
@@ -124,40 +152,97 @@ pub fn draw_dialogs(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                     ui.label("Podfolder eksportu:");
                     ui.text_edit_singleline(&mut app.settings.output_subfolder);
                 });
-                ui.label(egui::RichText::new(format!("Silnik obliczeniowy: {}", app.gpu_label)).size(11.5).color(TEXT_MUTED));
                 ui.separator();
-                if ui.add(egui::Button::new(egui::RichText::new("Zapisz ustawienia").strong().color(egui::Color32::BLACK)).fill(ACCENT_GOLD)).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Zapisz ustawienia").strong().color(egui::Color32::BLACK))
+                            .fill(ACCENT_GOLD),
+                    )
+                    .clicked()
+                {
                     let _ = app.settings.save();
-                    app.status = "Zapisano ustawienia Retusz 1.0".into();
+                    app.status = "Zapisano ustawienia Retusz 1.1".into();
                     app.show_settings_dialog = false;
                 }
             });
         app.show_settings_dialog &= open;
     }
 
-    // 3. Pomoc i skróty klawiszowe (?)
-    if app.show_help_dialog {
-        let mut open = app.show_help_dialog;
-        egui::Window::new("Skróty klawiszowe — Retusz 1.0")
+    // 3. Selektywne Kopiuj / Wklej wybrane grupy ustawień (Ctrl+Shift+C)
+    if app.show_copy_groups_dialog {
+        let mut open = app.show_copy_groups_dialog;
+        egui::Window::new("Kopiuj / Wklej wybrane ustawienia")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(380.0)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Wybierz grupy parametrów do skopiowania lub wklejenia na inne zdjęcie (usuwanie obiektów i maski pozostają lokalne):")
+                        .size(11.3)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                ui.checkbox(&mut app.copy_groups.tone_wb, "Światło, Kontrast i Balans bieli (Bradford)");
+                ui.checkbox(&mut app.copy_groups.color_hsl_grading, "Kolor HSL (8 kanałów) i Color Grading");
+                ui.checkbox(&mut app.copy_groups.portrait_3d, "Portret 3D (D&B, Plastyka, Skóra, Oczy)");
+                ui.checkbox(&mut app.copy_groups.detail, "Detal (Odszumianie, Ostrość, Ziarno 35 mm)");
+                ui.checkbox(&mut app.copy_groups.reference_cc, "Wzorzec i Kalibracja ColorChecker 24");
+                ui.checkbox(&mut app.copy_groups.crop, "Kadr i Prostowanie");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Kopiuj z bieżącego").strong().color(egui::Color32::BLACK))
+                                .fill(ACCENT_GOLD),
+                        )
+                        .clicked()
+                    {
+                        app.clipboard = Some(app.params.clone());
+                        app.status = "Skopiowano wybrane grupy ustawień do schowka".into();
+                        app.show_copy_groups_dialog = false;
+                    }
+                    if ui
+                        .add_enabled(app.clipboard.is_some(), egui::Button::new("Wklej wybrane"))
+                        .clicked()
+                    {
+                        if let Some(cp) = app.clipboard.clone() {
+                            app.params.copy_groups_from(&cp, app.copy_groups);
+                            app.record_history("Wklej wybrane ustawienia");
+                            app.dirty = true;
+                        }
+                        app.show_copy_groups_dialog = false;
+                    }
+                });
+            });
+        app.show_copy_groups_dialog &= open;
+    }
+
+    // 4. Pomoc i skróty klawiszowe (?)
+    if app.show_help_dialog {
+        let mut open = app.show_help_dialog;
+        egui::Window::new("Skróty klawiszowe — Retusz 1.1")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
             .show(ctx, |ui| {
                 for (k, desc) in [
                     ("G / D", "Przełącz Biblioteka (G) ↔ Edycja (D)"),
                     ("Spacja / \\", "Podgląd oryginału (przytrzymaj)"),
-                    ("C / Q / K / W / M", "Kadr · Usuń · Pędzel · Pipeta WB · Maska AI"),
+                    ("O / Enter", "Usuwanie obiektów AI (zaznacz i zatwierdź Enter)"),
+                    ("C / Q / K / W / M", "Kadr · Usuń skazę · Pędzel · Pipeta WB · Maska AI"),
+                    ("Ctrl+Shift+C", "Kopiuj / Wklej wybrane grupy ustawień"),
                     ("J", "Włącz / wyłącz zebrę przepałów i cieni"),
                     ("P / X / U", "Flaga: Wybrane / Odrzucone / Brak"),
                     ("0–5", "Ocena gwiazdkowa zdjęcia"),
-                    ("F6", "Pokaż / ukryj dolny pasek filmu"),
+                    ("F6", "Pokaż / ukryj dolną karuzelę miniaturek"),
                     ("F11 / Esc", "Pełny ekran bez ramek / wyjście"),
                     ("Ctrl+Z / Ctrl+Y", "Cofnij / Ponów (Historia zmian)"),
                     ("← / →", "Poprzednie / następne zdjęcie w serii"),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([115.0, 18.0], egui::Label::new(egui::RichText::new(k).monospace().strong().color(ACCENT_GOLD)));
+                        ui.add_sized([125.0, 18.0], egui::Label::new(egui::RichText::new(k).monospace().strong().color(ACCENT_GOLD)));
                         ui.label(desc);
                     });
                 }

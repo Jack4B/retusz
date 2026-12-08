@@ -9,9 +9,11 @@
 //! Author: Jack4B.
 
 use crate::color::{lab_to_rgb01, lin_to_srgb, rgb01_to_lab, srgb_to_lin, Lut3D};
+use crate::colorchecker::calibrate_from_patches;
 use crate::detail::{apply_detail_u16, apply_detail_u8};
 use crate::dnb::{apply_mask_strokes, brush_map, dodge_burn_v2, dodge_burn_v2_u16, skin_mask, FaceBox};
 use crate::geometry::clamp_crop;
+use crate::inpaint::{apply_object_removals_u16, apply_object_removals_u8};
 use crate::params::Params;
 use crate::relight::{relight_gain_2axis, subject_mask};
 use crate::skin_physics::{
@@ -66,8 +68,12 @@ fn bake_single_lut(
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
     is_skin: bool,
+    grid_n: usize,
 ) -> Lut3D {
-    let mut lut = Lut3D::identity(33);
+    let mut lut = Lut3D::identity(grid_n);
+    let cc_lut = params.cc_measured.as_ref().map(|meas| {
+        calibrate_from_patches(meas, None, [[0.0; 2]; 24], 4.0).lut
+    });
     let has_ref = src_stats.is_some() && ref_stats.is_some() && params.strength > 1e-4;
     let ref_weight = if is_skin {
         (params.strength * params.skin).clamp(0.0, 1.0)
@@ -78,7 +84,11 @@ fn bake_single_lut(
         .then(|| bradford_matrix(params.temp, params.tint));
 
     lut.data.par_iter_mut().for_each(|rgb| {
-        let s0 = *rgb;
+        let s0 = if let Some(ref cc) = cc_lut {
+            cc.sample_tetra(*rgb)
+        } else {
+            *rgb
+        };
         let mut s = if has_ref && ref_weight > 1e-4 {
             let ss = src_stats.unwrap();
             let rs = ref_stats.unwrap();
@@ -113,15 +123,34 @@ fn bake_single_lut(
     lut
 }
 
+/// Build dual `grid_n^3` 3D LUTs (`17` for ultra-fast interactive dragging, `33` for full quality).
+pub fn build_studio_luts_grid(
+    params: &Params,
+    src_stats: Option<ReferenceStats>,
+    ref_stats: Option<ReferenceStats>,
+    grid_n: usize,
+) -> (Lut3D, Lut3D) {
+    let n = grid_n.clamp(9, 33);
+    let lut_bg = bake_single_lut(params, src_stats, ref_stats, false, n);
+    let needs_skin_lut = params.skin_fill.abs() > 1e-4
+        || params.skin_cast > 1e-4
+        || params.skin_hue.abs() > 1e-4
+        || (src_stats.is_some() && ref_stats.is_some() && (params.skin - 1.0).abs() > 1e-4);
+    let lut_sk = if needs_skin_lut {
+        bake_single_lut(params, src_stats, ref_stats, true, n)
+    } else {
+        lut_bg.clone()
+    };
+    (lut_bg, lut_sk)
+}
+
 /// Build dual 33^3 3D LUTs `(lut_bg, lut_sk)` mixed via the guided skin mask.
 pub fn build_studio_luts(
     params: &Params,
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
 ) -> (Lut3D, Lut3D) {
-    let lut_bg = bake_single_lut(params, src_stats, ref_stats, false);
-    let lut_sk = bake_single_lut(params, src_stats, ref_stats, true);
-    (lut_bg, lut_sk)
+    build_studio_luts_grid(params, src_stats, ref_stats, 33)
 }
 
 /// Build the primary background 33^3 3D LUT (backwards-compatible helper).
@@ -130,7 +159,7 @@ pub fn build_studio_lut(
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
 ) -> Lut3D {
-    bake_single_lut(params, src_stats, ref_stats, false)
+    bake_single_lut(params, src_stats, ref_stats, false, 33)
 }
 
 #[inline]
@@ -146,7 +175,7 @@ fn soft_knee_gain(val: f32, g: f32) -> f32 {
     }
 }
 
-fn has_spatial_gain(params: &Params, has_depth: bool) -> bool {
+pub fn has_spatial_gain(params: &Params, has_depth: bool) -> bool {
     params.clarity.abs() > 1e-3
         || (has_depth && (params.plastic > 1e-3 || params.bg_exposure.abs() > 1e-3))
         || !params.strokes.is_empty()
@@ -296,11 +325,18 @@ pub fn render_photo_cpu_ex(
         skin = apply_mask_strokes(&skin, w, h, &params.mask_strokes, Some(rgb8));
     }
 
-    // 1. Dodge & Burn v2 + Portrait Details (blemish/under_eye/eyes_teeth) + Healing Brush (Q)
-    let mut base_rgb = if params.db > 1e-3 && !faces.is_empty() {
-        dodge_burn_v2(rgb8, w, h, &skin, faces, params.db)
+    // 0. Content-Aware Object Removal (Obiekt O) before local D&B/healing
+    let clean_src = if !params.object_removals.is_empty() {
+        apply_object_removals_u8(rgb8, w, h, &params.object_removals)
     } else {
         rgb8.to_vec()
+    };
+
+    // 1. Dodge & Burn v2 + Portrait Details (blemish/under_eye/eyes_teeth) + Healing Brush (Q)
+    let mut base_rgb = if params.db > 1e-3 && !faces.is_empty() {
+        dodge_burn_v2(&clean_src, w, h, &skin, faces, params.db)
+    } else {
+        clean_src
     };
     if !faces.is_empty()
         && (params.blemish > 1e-4 || params.under_eye > 1e-4 || params.eyes_teeth > 1e-4)
@@ -430,7 +466,7 @@ pub fn render_photo_cpu_ex(
 }
 
 /// True 16-bit end-to-end studio rendering pipeline (`u16` 0..65535 -> `u16` 0..65535).
-/// Zero intermediate 8-bit quantization across D&B, portrait details, heal brush, dual tetrahedral LUTs,
+/// Zero intermediate 8-bit quantization across Object Removal, D&B, portrait details, heal brush, dual tetrahedral LUTs,
 /// 3-channel spatial gain, vignette, and strip-based Detail pass (for genuine 16-bit TIFF/PNG export).
 #[allow(clippy::too_many_arguments)]
 pub fn render_photo_u16(
@@ -466,11 +502,18 @@ pub fn render_photo_u16(
         Vec::new()
     };
 
-    // 1. Native 16-bit D&B v2 + Portrait Details + Healing Brush
-    let mut base16 = if params.db > 1e-3 && !faces.is_empty() {
-        dodge_burn_v2_u16(rgb16, w, h, &skin, faces, params.db)
+    // 0. Native 16-bit Content-Aware Object Removal (Obiekt O)
+    let clean16 = if !params.object_removals.is_empty() {
+        apply_object_removals_u16(rgb16, w, h, &params.object_removals)
     } else {
         rgb16.to_vec()
+    };
+
+    // 1. Native 16-bit D&B v2 + Portrait Details + Healing Brush
+    let mut base16 = if params.db > 1e-3 && !faces.is_empty() {
+        dodge_burn_v2_u16(&clean16, w, h, &skin, faces, params.db)
+    } else {
+        clean16
     };
     if !faces.is_empty()
         && (params.blemish > 1e-4 || params.under_eye > 1e-4 || params.eyes_teeth > 1e-4)
