@@ -243,6 +243,7 @@ fn test_python_v094_database_and_reference_compatibility() {
     let dir = std::env::temp_dir().join(format!("retusz_pydb_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = retusz_core::settings::canonical_clean(&dir);
 
     // 1. Exact Python v0.9.4 settings.json format (with string export.sharpen, export.profile, format="png")
     let py_settings = r#"{
