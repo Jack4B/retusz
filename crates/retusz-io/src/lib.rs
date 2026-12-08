@@ -126,4 +126,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_exif_subifd_shooting_metadata() {
+        // Minimal valid Little-Endian TIFF with IFD0 (Make, Model, ExifIFD pointer) + ExifIFD
+        let mut tiff = Vec::<u8>::new();
+        // Header: "II", 42, IFD0 at offset 8
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        // IFD0 at offset 8: 3 entries (2 + 3*12 + 4 = 42 bytes -> ends at 50)
+        // Strings/ExifIFD placed starting at offset 64
+        let make_off = 64u32;
+        let model_off = 80u32;
+        let exif_ifd_off = 104u32;
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        // Tag 0x010F Make (ASCII, len 5: "Sony\0")
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&5u32.to_le_bytes());
+        tiff.extend_from_slice(&make_off.to_le_bytes());
+        // Tag 0x0110 Model (ASCII, len 9: "ILCE-7M4\0")
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&9u32.to_le_bytes());
+        tiff.extend_from_slice(&model_off.to_le_bytes());
+        // Tag 0x8769 ExifIFDPointer (LONG)
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&exif_ifd_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        tiff.resize(make_off as usize, 0);
+        tiff.extend_from_slice(b"Sony\0");
+        tiff.resize(model_off as usize, 0);
+        tiff.extend_from_slice(b"ILCE-7M4\0");
+
+        // ExifIFD at offset 104: 5 entries (2 + 5*12 + 4 = 66 bytes -> ends at 170)
+        let exp_off = 180u32;
+        let fnum_off = 188u32;
+        let fl_off = 196u32;
+        let lens_off = 204u32;
+        tiff.resize(exif_ifd_off as usize, 0);
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        // 0x829A ExposureTime (1/500 s)
+        tiff.extend_from_slice(&0x829Au16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&exp_off.to_le_bytes());
+        // 0x829D FNumber (18/10 = f/1.8)
+        tiff.extend_from_slice(&0x829Du16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&fnum_off.to_le_bytes());
+        // 0x8827 ISO (100)
+        tiff.extend_from_slice(&0x8827u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&100u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        // 0x920A FocalLength (85/1 = 85 mm)
+        tiff.extend_from_slice(&0x920Au16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&fl_off.to_le_bytes());
+        // 0xA434 LensModel ("FE 85mm F1.8\0")
+        tiff.extend_from_slice(&0xA434u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&13u32.to_le_bytes());
+        tiff.extend_from_slice(&lens_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        tiff.resize(exp_off as usize, 0);
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&500u32.to_le_bytes());
+        tiff.resize(fnum_off as usize, 0);
+        tiff.extend_from_slice(&18u32.to_le_bytes());
+        tiff.extend_from_slice(&10u32.to_le_bytes());
+        tiff.resize(fl_off as usize, 0);
+        tiff.extend_from_slice(&85u32.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.resize(lens_off as usize, 0);
+        tiff.extend_from_slice(b"FE 85mm F1.8\0");
+
+        let meta = exif::parse_exif_from_bytes(&tiff);
+        assert_eq!(meta.make.as_deref(), Some("Sony"));
+        assert_eq!(meta.model.as_deref(), Some("ILCE-7M4"));
+        assert_eq!(meta.lens_model.as_deref(), Some("FE 85mm F1.8"));
+        assert_eq!(meta.iso, Some(100));
+        assert_eq!(meta.shooting_summary(), "85 mm · f/1.8 · 1/500 s · ISO 100");
+        assert_eq!(meta.camera_summary(), "Sony ILCE-7M4 · FE 85mm F1.8");
+    }
 }

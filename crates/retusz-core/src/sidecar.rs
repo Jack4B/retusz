@@ -109,7 +109,15 @@ pub fn parse_params_tolerant(val: &Value) -> Params {
     }
     // Ultra-safe fallback: remove complex vector fields if an old Python stroke tuple differed,
     // preserving every tonal/colour/portrait slider and `reference_path`!
-    for key in ["strokes", "heal_strokes", "mask_strokes", "object_removals", "cc_measured"] {
+    for key in [
+        "strokes",
+        "heal_strokes",
+        "mask_strokes",
+        "object_removals",
+        "local_masks",
+        "curve",
+        "cc_measured",
+    ] {
         cleaned.remove(key);
     }
     serde_json::from_value::<Params>(Value::Object(cleaned))

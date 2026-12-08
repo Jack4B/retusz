@@ -6,12 +6,16 @@
 pub mod bgu;
 pub mod color;
 pub mod colorchecker;
+pub mod cube_lut;
+pub mod curve;
 pub mod detail;
 pub mod dnb;
 pub mod export;
 pub mod geometry;
 pub mod histo;
 pub mod inpaint;
+pub mod masks;
+pub mod optics;
 pub mod params;
 pub mod pipeline;
 pub mod relight;
