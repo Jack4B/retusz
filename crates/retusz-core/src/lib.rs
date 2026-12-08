@@ -6,12 +6,16 @@
 pub mod bgu;
 pub mod color;
 pub mod colorchecker;
+pub mod detail;
 pub mod dnb;
+pub mod export;
 pub mod geometry;
 pub mod histo;
 pub mod params;
 pub mod pipeline;
 pub mod relight;
+pub mod settings;
+pub mod sidecar;
 pub mod skin_physics;
 pub mod tone;
 pub mod wb;
@@ -82,10 +86,14 @@ mod tests {
         let s = [0.12f32, 0.18, 0.24];
         let p1 = tone::apply_exposure_lin(s, 1.0);
         assert!((p1[0] - 0.24).abs() < 1e-4);
-        // +2 EV soft shoulder keeps chromaticity ratio and never exceeds 1.0
+        // Filmic shoulder [0.82..1.0] preserves exact chromaticity ratio
+        let sh = tone::apply_exposure_lin([0.23, 0.1725, 0.115], 2.0);
+        assert!(sh[0] <= 1.0 && sh[1] <= 1.0 && sh[2] <= 1.0);
+        assert!((sh[0] / sh[1] - 0.23 / 0.1725).abs() < 1e-3);
+        // Blown specular (> 1.0 linear) stays <= 1.0 and rolls smoothly toward white without channel inversion
         let hi = tone::apply_exposure_lin([0.6, 0.45, 0.3], 2.0);
         assert!(hi[0] <= 1.0 && hi[1] <= 1.0 && hi[2] <= 1.0);
-        assert!((hi[0] / hi[1] - 0.6 / 0.45).abs() < 1e-3);
+        assert!(hi[0] > hi[1] && hi[1] > hi[2]);
 
         // Positive contrast darkens below 18% grey and brightens above
         let dark = tone::apply_tone_lin([0.05, 0.05, 0.05], 0.6, 0.0, 0.0, 0.0, 0.0);

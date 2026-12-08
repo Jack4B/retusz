@@ -94,19 +94,25 @@ pub fn bradford_matrix(temp: f32, tint: f32) -> [[f32; 3]; 3] {
     out
 }
 
-/// Apply Bradford CAT white balance to sRGB [0..1].
-pub fn apply_bradford01(rgb01: [f32; 3], temp: f32, tint: f32) -> [f32; 3] {
-    if temp.abs() < 1e-6 && tint.abs() < 1e-6 {
-        return rgb01;
-    }
+/// Apply a precomputed 3x3 Bradford matrix to sRGB [0..1] (fast hot-loop path for 3D LUT baking).
+#[inline]
+pub fn apply_bradford01_mat(rgb01: [f32; 3], m: &[[f32; 3]; 3]) -> [f32; 3] {
     let lin = srgb_to_lin(rgb01);
-    let m = bradford_matrix(temp, tint);
     let x = [
         (m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2]).clamp(0.0, 1.0),
         (m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2]).clamp(0.0, 1.0),
         (m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2]).clamp(0.0, 1.0),
     ];
     lin_to_srgb(x)
+}
+
+/// Apply Bradford CAT white balance to sRGB [0..1].
+pub fn apply_bradford01(rgb01: [f32; 3], temp: f32, tint: f32) -> [f32; 3] {
+    if temp.abs() < 1e-6 && tint.abs() < 1e-6 {
+        return rgb01;
+    }
+    let m = bradford_matrix(temp, tint);
+    apply_bradford01_mat(rgb01, &m)
 }
 
 /// Exact inverse of Bradford CAT for the white-balance eyedropper:
@@ -143,3 +149,105 @@ pub fn solve_eyedropper(patch_rgb8: &[[u8; 3]]) -> (f32, f32) {
     let tint = (-((l * s).sqrt() / m).ln() / (TINT_STRENGTH as f64)).clamp(-1.0, 1.0) as f32;
     (temp, tint)
 }
+
+/// Automatic scene white balance via Shades-of-Gray (Finlayson & Trezzi 2004, Minkowski norm `p_norm = 6`)
+/// in Bradford cone space, excluding detected faces and skin-locus pixels so warm skin is never mistaken
+/// for an ambient warm cast. Returns `(temp, tint)` in `-0.65..0.65`, `-0.55..0.55`.
+pub fn auto_wb_scene(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    faces_norm: &[[f32; 4]],
+    p_norm: f64,
+    damping: f64,
+) -> (f32, f32) {
+    if w == 0 || h == 0 || rgb8.len() < w * h * 3 {
+        return (0.0, 0.0);
+    }
+    let step = (w.max(h) / 256).max(1);
+    let sw = (w / step).max(1);
+    let sh = (h / step).max(1);
+    let mut non_skin_lin: Vec<[f64; 3]> = Vec::new();
+    let mut all_valid_lin: Vec<[f64; 3]> = Vec::new();
+
+    for sy in 0..sh {
+        let y = (sy * step).min(h - 1);
+        let yn = y as f32 / h as f32;
+        for sx in 0..sw {
+            let x = (sx * step).min(w - 1);
+            let xn = x as f32 / w as f32;
+            let idx = (y * w + x) * 3;
+            let (r, g, b) = (rgb8[idx], rgb8[idx + 1], rgb8[idx + 2]);
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            if mx >= 246 || mn <= 12 {
+                continue;
+            }
+            let mut in_face = false;
+            for &[fx, fy, fw, fh] in faces_norm {
+                if xn >= fx - 0.1 * fw
+                    && xn <= fx + 1.1 * fw
+                    && yn >= fy - 0.1 * fh
+                    && yn <= fy + 1.35 * fh
+                {
+                    in_face = true;
+                    break;
+                }
+            }
+            if in_face {
+                continue;
+            }
+            let lin = srgb_to_lin([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+            let lin64 = [lin[0] as f64, lin[1] as f64, lin[2] as f64];
+            all_valid_lin.push(lin64);
+
+            let rf = r as f32;
+            let gf = g as f32;
+            let bf = b as f32;
+            let yv = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+            let cr = 128.0 + 0.713 * (rf - yv);
+            let cb = 128.0 + 0.564 * (bf - yv);
+            let is_skin_like = (136.0..=178.0).contains(&cr) && (80.0..=130.0).contains(&cb);
+            if !is_skin_like {
+                non_skin_lin.push(lin64);
+            }
+        }
+    }
+
+    let min_non_skin = 64usize.max((0.08 * (sw * sh) as f64) as usize);
+    let samples = if non_skin_lin.len() >= min_non_skin {
+        &non_skin_lin
+    } else {
+        &all_valid_lin
+    };
+    if samples.len() < 32 {
+        return (0.0, 0.0);
+    }
+
+    let mut acc = [0.0f64; 3];
+    for s in samples {
+        acc[0] += s[0].max(1e-5).powf(p_norm);
+        acc[1] += s[1].max(1e-5).powf(p_norm);
+        acc[2] += s[2].max(1e-5).powf(p_norm);
+    }
+    let inv_n = 1.0 / samples.len() as f64;
+    let est_rgb = [
+        (acc[0] * inv_n).powf(1.0 / p_norm),
+        (acc[1] * inv_n).powf(1.0 / p_norm),
+        (acc[2] * inv_n).powf(1.0 / p_norm),
+    ];
+
+    let srgb_to_bfd = mat_mul(XYZ_TO_BFD, SRGB_TO_XYZ);
+    let white_bfd = mul_mv(srgb_to_bfd, [1.0, 1.0, 1.0]);
+    let raw_lms = mul_mv(srgb_to_bfd, est_rgb);
+    let l = raw_lms[0] / white_bfd[0];
+    let m = raw_lms[1] / white_bfd[1];
+    let s = raw_lms[2] / white_bfd[2];
+    if l <= 1e-6 || m <= 1e-6 || s <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let dt = ((s / l).ln() / (2.0 * TEMP_STRENGTH as f64) * damping).clamp(-0.65, 0.65);
+    let dti = (-((l * s).sqrt() / m).ln() / (TINT_STRENGTH as f64) * damping).clamp(-0.55, 0.55);
+    (((dt * 1000.0).round() / 1000.0) as f32, ((dti * 1000.0).round() / 1000.0) as f32)
+}
+

@@ -2515,6 +2515,7 @@ dependencies = [
 name = "retusz-core"
 version = "0.9.4"
 dependencies = [
+ "image",
  "rayon",
  "serde",
  "serde_json",

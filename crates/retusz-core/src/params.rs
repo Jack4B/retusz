@@ -13,6 +13,65 @@ fn default_aspect() -> String { "free".to_string() }
 fn default_preset_cat() -> String { "Własne".to_string() }
 
 fn default_sharpen_mode() -> String { "portrait".to_string() }
+fn default_brush_mode() -> String { "dodge".to_string() }
+fn default_mask_mode() -> String { "add".to_string() }
+fn default_brush_size() -> f32 { 0.03 }
+fn default_heal_size() -> f32 { 0.018 }
+fn default_half() -> f32 { 0.5 }
+fn default_soft4() -> f32 { 0.4 }
+
+/// Manual Dodge/Burn local adjustment stroke (`Pędzel K`), normalized 0..1 coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrushStroke {
+    #[serde(default = "default_brush_mode")]
+    pub mode: String, // "dodge" | "burn"
+    #[serde(default = "default_brush_size")]
+    pub size: f32,
+    #[serde(default = "default_half")]
+    pub strength: f32,
+    #[serde(default = "default_half")]
+    pub softness: f32,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Non-destructive Frequency-Separated Healing Brush stroke (`Usuń Q`), normalized 0..1 coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealStroke {
+    #[serde(default = "default_heal_size")]
+    pub size: f32,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Manual AI Skin Mask refinement stroke (`+ Dodaj` / `- Usuń`), normalized 0..1 coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskStroke {
+    #[serde(default = "default_mask_mode")]
+    pub mode: String, // "add" | "sub"
+    #[serde(default = "default_brush_size")]
+    pub size: f32,
+    #[serde(default = "default_soft4")]
+    pub softness: f32,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Named editing snapshot (`Migawki A/B`) for rapid non-destructive look comparisons.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub name: String,
+    pub params: Params,
+}
+
+impl Snapshot {
+    pub fn new(name: impl Into<String>, params: &Params) -> Self {
+        Self {
+            name: name.into(),
+            params: params.clone(),
+        }
+    }
+}
 
 /// Non-destructive photographic and portrait adjustment parameters.
 /// Fully backwards-compatible with `*.retusz.json` and `retusz-seria.json`.
@@ -36,6 +95,8 @@ pub struct Params {
     pub deshine: f32,        //  0.0 .. +1.0 ('Redukcja połysku' Dichromatic SUV De-Shine)
     #[serde(default)]
     pub blemish: f32,        //  0.0 .. +1.0 ('Niedoskonałości' Two-band pore-preserving auto-heal)
+    #[serde(default)]
+    pub under_eye: f32,      //  0.0 .. +1.0 ('Cienie pod oczami' Anatomical under-eye dark-circle softener)
     #[serde(default)]
     pub eyes_teeth: f32,     //  0.0 .. +1.0 ('Oczy i zęby' Anatomical iris/sclera/teeth enhancer)
     #[serde(default)]
@@ -68,6 +129,8 @@ pub struct Params {
     pub sharpen_mode: String,// 'portrait' | 'rl' | 'edges' | 'soft'
     #[serde(default)]
     pub denoise: f32,        //  0.0 .. +1.0 ('Odszumianie')
+    #[serde(default)]
+    pub grain: f32,          //  0.0 .. +1.0 ('Ziarno filmowe' organic midtone monochrome 35 mm grain)
     #[serde(default)]
     pub vibrance: f32,       // -1.0 .. +1.0
     #[serde(default)]
@@ -117,6 +180,12 @@ pub struct Params {
     #[serde(default = "default_aspect", alias = "crop_aspect")]
     pub aspect: String,
     #[serde(default)]
+    pub strokes: Vec<BrushStroke>,
+    #[serde(default)]
+    pub heal_strokes: Vec<HealStroke>,
+    #[serde(default)]
+    pub mask_strokes: Vec<MaskStroke>,
+    #[serde(default)]
     pub rating: u8,
     #[serde(default)]
     pub flag: i8,
@@ -138,6 +207,7 @@ impl Default for Params {
             skin_hue: 0.0,
             deshine: 0.0,
             blemish: 0.0,
+            under_eye: 0.0,
             eyes_teeth: 0.0,
             mask_hue_tol: 0.0,
             mask_protect: 0.0,
@@ -154,6 +224,7 @@ impl Default for Params {
             sharpen_amount: 0.0,
             sharpen_mode: "portrait".to_string(),
             denoise: 0.0,
+            grain: 0.0,
             vibrance: 0.0,
             saturation: 0.0,
             shadow_tone: 0.0,
@@ -178,6 +249,9 @@ impl Default for Params {
             angle: 0.0,
             crop: None,
             aspect: "orig".to_string(),
+            strokes: Vec::new(),
+            heal_strokes: Vec::new(),
+            mask_strokes: Vec::new(),
             rating: 0,
             flag: 0,
             reference_path: None,
@@ -185,6 +259,129 @@ impl Default for Params {
         }
     }
 }
+
+impl Params {
+    /// Pure as-loaded zeroed parameters (`Czyste 0%`): 0% D&B, 0% 3D, 0% vignette, 0% reference, no strokes/crop.
+    /// Optionally preserves per-photo metadata (`rating`, `flag`, `reference_path`, `ref_colorchecker`).
+    pub fn clean_original(keep_from: Option<&Params>) -> Self {
+        let mut p = Self {
+            strength: 0.0,
+            skin: 1.0,
+            vignette: 0.0,
+            db: 0.0,
+            plastic: 0.0,
+            skin_even: 0.0,
+            ..Self::default()
+        };
+        if let Some(k) = keep_from {
+            p.rating = k.rating;
+            p.flag = k.flag;
+            p.reference_path = k.reference_path.clone();
+            p.ref_colorchecker = k.ref_colorchecker;
+        }
+        p
+    }
+
+    /// Clear strictly per-photo fields (strokes, heal/mask strokes, straighten, crop, rating, flag, reference override).
+    pub fn strip_per_photo(&mut self) {
+        self.strokes.clear();
+        self.heal_strokes.clear();
+        self.mask_strokes.clear();
+        self.angle = 0.0;
+        self.crop = None;
+        self.rating = 0;
+        self.flag = 0;
+        self.reference_path = None;
+        self.ref_colorchecker = false;
+    }
+
+    /// Copy global/series adjustments from `src` while strictly preserving this photo's per-photo fields.
+    pub fn copy_global_from(&mut self, src: &Params) {
+        let strokes = self.strokes.clone();
+        let heal_strokes = self.heal_strokes.clone();
+        let mask_strokes = self.mask_strokes.clone();
+        let angle = self.angle;
+        let crop = self.crop;
+        let aspect = self.aspect.clone();
+        let rating = self.rating;
+        let flag = self.flag;
+        let reference_path = self.reference_path.clone();
+        let ref_colorchecker = self.ref_colorchecker;
+
+        *self = src.clone();
+        self.strokes = strokes;
+        self.heal_strokes = heal_strokes;
+        self.mask_strokes = mask_strokes;
+        self.angle = angle;
+        self.crop = crop;
+        self.aspect = aspect;
+        self.rating = rating;
+        self.flag = flag;
+        self.reference_path = reference_path;
+        self.ref_colorchecker = ref_colorchecker;
+    }
+
+    /// Clamp all numeric sliders into their valid photographic ranges.
+    pub fn clamped(mut self) -> Self {
+        self.exposure = self.exposure.clamp(-2.0, 2.0);
+        self.strength = self.strength.clamp(0.0, 1.0);
+        self.skin = self.skin.clamp(0.0, 1.0);
+        self.vignette = self.vignette.clamp(-1.0, 1.0);
+        self.db = self.db.clamp(0.0, 1.0);
+        self.plastic = self.plastic.clamp(0.0, 1.0);
+        self.skin_even = self.skin_even.clamp(0.0, 1.0);
+        self.mixed_light = self.mixed_light.clamp(0.0, 1.0);
+        self.skin_cast = self.skin_cast.clamp(0.0, 1.0);
+        self.deshine = self.deshine.clamp(0.0, 1.0);
+        self.blemish = self.blemish.clamp(0.0, 1.0);
+        self.under_eye = self.under_eye.clamp(0.0, 1.0);
+        self.eyes_teeth = self.eyes_teeth.clamp(0.0, 1.0);
+        self.mask_protect = self.mask_protect.clamp(0.0, 1.0);
+        self.sharpen_amount = self.sharpen_amount.clamp(0.0, 1.0);
+        self.denoise = self.denoise.clamp(0.0, 1.0);
+        self.grain = self.grain.clamp(0.0, 1.0);
+        self.wide = self.wide.clamp(0.0, 1.0);
+
+        self.contrast = self.contrast.clamp(-1.0, 1.0);
+        self.brightness = self.brightness.clamp(-1.0, 1.0);
+        self.dehaze = self.dehaze.clamp(-1.0, 1.0);
+        self.texture = self.texture.clamp(-1.0, 1.0);
+        self.shadows = self.shadows.clamp(-1.0, 1.0);
+        self.highlights = self.highlights.clamp(-1.0, 1.0);
+        self.whites = self.whites.clamp(-1.0, 1.0);
+        self.blacks = self.blacks.clamp(-1.0, 1.0);
+        self.clarity = self.clarity.clamp(-1.0, 1.0);
+        self.saturation = self.saturation.clamp(-1.0, 1.0);
+        self.vibrance = self.vibrance.clamp(-1.0, 1.0);
+        self.shadow_tone = self.shadow_tone.clamp(-1.0, 1.0);
+        self.midtone_tone = self.midtone_tone.clamp(-1.0, 1.0);
+        self.highlight_tone = self.highlight_tone.clamp(-1.0, 1.0);
+        self.grading_balance = self.grading_balance.clamp(-1.0, 1.0);
+        self.hsl_green = self.hsl_green.clamp(-1.0, 1.0);
+        self.hsl_blue = self.hsl_blue.clamp(-1.0, 1.0);
+        self.skin_fill = self.skin_fill.clamp(-1.0, 1.0);
+        self.skin_hue = self.skin_hue.clamp(-1.0, 1.0);
+        self.mask_hue_tol = self.mask_hue_tol.clamp(-1.0, 1.0);
+        self.temp = self.temp.clamp(-1.0, 1.0);
+        self.tint = self.tint.clamp(-1.0, 1.0);
+        self.light_x = self.light_x.clamp(-1.0, 1.0);
+        self.light_y = self.light_y.clamp(-1.0, 1.0);
+        self.bg_exposure = self.bg_exposure.clamp(-1.0, 1.0);
+        self.angle = self.angle.clamp(-45.0, 45.0);
+        for i in 0..8 {
+            self.hsl_hue[i] = self.hsl_hue[i].clamp(-1.0, 1.0);
+            self.hsl_sat[i] = self.hsl_sat[i].clamp(-1.0, 1.0);
+            self.hsl_lum[i] = self.hsl_lum[i].clamp(-1.0, 1.0);
+        }
+        if !matches!(self.sharpen_mode.as_str(), "portrait" | "rl" | "edges" | "soft") {
+            self.sharpen_mode = "portrait".to_string();
+        }
+        self.rating = self.rating.min(5);
+        self.flag = self.flag.clamp(-1, 1);
+        self
+    }
+}
+
 
 /// Parameters for AI Grading Transfer (`Przenieś grading z AI`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
