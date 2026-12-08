@@ -31,7 +31,7 @@ use std::time::Instant;
 use theme::{apply_studio_visuals, ACCENT_GOLD, BG_CARD, BG_ELEVATED, BORDER_SUBTLE, TEXT_MUTED};
 
 #[derive(Parser, Debug)]
-#[command(name = "retusz", version = "1.1.0", author = "Jack4B")]
+#[command(name = "retusz", version = "1.2.0", author = "Jack4B")]
 struct CliArgs {
     #[command(subcommand)]
     cmd: Option<Command>,
@@ -43,9 +43,12 @@ struct CliArgs {
     /// Optional PNG path: capture a screenshot of the Studio GUI after rendering and exit cleanly
     #[arg(long)]
     screenshot: Option<PathBuf>,
-    /// Optional initial tool to activate (`object` | `crop` | `mask`) for scripted checks
+    /// Optional initial tool to activate (`object` | `crop` | `mask` | `masks` | `curve` | `optics`) for scripted checks
     #[arg(long)]
     tool: Option<String>,
+    /// Optional initial preset name to apply on startup (e.g. `"Ciepły złoty"`)
+    #[arg(long)]
+    preset: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -91,6 +94,9 @@ fn handle_shortcuts(app: &mut RetuszStudioApp, ctx: &egui::Context) {
         if i.key_pressed(egui::Key::F6) {
             app.show_filmstrip = !app.show_filmstrip;
         }
+        if i.key_pressed(egui::Key::F7) {
+            app.show_left_panel = !app.show_left_panel;
+        }
         if i.key_pressed(egui::Key::F11) {
             app.fullscreen = !app.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
@@ -125,6 +131,14 @@ fn handle_shortcuts(app: &mut RetuszStudioApp, ctx: &egui::Context) {
             } else {
                 LocalTool::ObjectRemove
             };
+        }
+        if i.key_pressed(egui::Key::L) && !i.modifiers.ctrl {
+            app.active_tool = if app.active_tool == LocalTool::LocalMasks {
+                LocalTool::None
+            } else {
+                LocalTool::LocalMasks
+            };
+            app.dirty = true;
         }
         if i.key_pressed(egui::Key::Enter)
             && app.active_tool == LocalTool::ObjectRemove
@@ -186,8 +200,8 @@ fn handle_shortcuts(app: &mut RetuszStudioApp, ctx: &egui::Context) {
     });
 }
 
-/// Sleek 48px 3-zone darkroom top header matching & surpassing Python v0.9.3:
-/// - Left: rounded menu pills (`Plik ▾`, `Edycja ▾`, `Zdjęcie ▾`, `Widok ▾`) + `Presety ▾` + `+`
+/// Sleek 48px 3-zone darkroom top header:
+/// - Left: rounded menu pills (`Plik ▾`, `Edycja ▾`, `Zdjęcie ▾`, `Widok ▾`) + labeled `Presety ▾` + `+`
 /// - Center: centered segmented pill capsule `[ Biblioteka (G) | Edycja (D) | Porównaj | Grading z AI ]`
 /// - Right: `Skupienie`, `F11`, `Ustawienia`, `?`, `Zapisz`, gold `Eksportuj…`
 fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
@@ -201,7 +215,7 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
         )
         .show(ctx, |ui| {
             ui.columns(3, |cols| {
-                // ═══ ZONE 1 (LEFT): Menus + Presets selector right in the header ═══
+                // ═══ ZONE 1 (LEFT): Menus + Labeled Presets selector right in the header ═══
                 cols[0].horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.menu_button("Plik ▾", |ui| {
@@ -214,6 +228,16 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         if ui.button("Otwórz folder…").clicked() {
                             if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                 app.open_path(&p);
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Wczytaj profil 3D LUT (.cube)…").clicked() {
+                            if let Some(lp) = rfd::FileDialog::new()
+                                .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
+                                .pick_file()
+                            {
+                                app.import_cube_lut(&lp);
                             }
                             ui.close_menu();
                         }
@@ -280,6 +304,24 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                             app.active_tool = LocalTool::ObjectRemove;
                             ui.close_menu();
                         }
+                        if ui.button("◐ Maski lokalne: Gradient / Radialna (L)").clicked() {
+                            app.mode = AppMode::Edycja;
+                            app.active_tool = LocalTool::LocalMasks;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("↺ Obróć 90° w lewo").clicked() {
+                            app.rotate_photo_90(-1);
+                            ui.close_menu();
+                        }
+                        if ui.button("↻ Obróć 90° w prawo").clicked() {
+                            app.rotate_photo_90(1);
+                            ui.close_menu();
+                        }
+                        if ui.button("⇄ Odbicie poziome").clicked() {
+                            app.toggle_flip_h();
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Przypisz własny wzorzec…").clicked() {
                             if let Some(rp) = rfd::FileDialog::new().pick_file() {
@@ -299,6 +341,9 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
                         }
                     });
                     ui.menu_button("Widok ▾", |ui| {
+                        if ui.checkbox(&mut app.show_left_panel, "Lewy panel Presetów i Historii (F7)").clicked() {
+                            ui.close_menu();
+                        }
                         if ui.checkbox(&mut app.show_filmstrip, "Dolna karuzela miniaturek (F6)").clicked() {
                             ui.close_menu();
                         }
@@ -313,33 +358,23 @@ fn draw_top_bar(app: &mut RetuszStudioApp, ctx: &egui::Context) {
 
                     ui.separator();
 
-                    // Compact Presets dropdown directly in top bar (just like Python v0.9.3!)
+                    ui.label(egui::RichText::new("Presety:").size(11.3).color(ACCENT_GOLD));
                     egui::ComboBox::from_id_salt("top_presets_combo")
                         .selected_text(&app.selected_preset)
-                        .width(132.0)
+                        .width(122.0)
                         .show_ui(ui, |ui| {
                             let list = app.presets.clone();
                             for pr in list {
                                 let tag = if pr.builtin {
-                                    format!("{} ({})", pr.name, pr.category)
+                                    format!("{} · {}", pr.name, pr.category)
                                 } else {
                                     format!("★ {}", pr.name)
                                 };
                                 if ui.selectable_label(app.selected_preset == pr.name, tag).clicked() {
-                                    app.params = pr.apply_to(&app.params);
-                                    app.selected_preset = pr.name.clone();
-                                    app.record_history(format!("Preset: {}", pr.name));
-                                    app.dirty = true;
+                                    app.apply_preset(pr);
                                 }
                             }
                         });
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Zapisz bieżące ustawienia jako własny preset")
-                        .clicked()
-                    {
-                        app.show_save_preset = !app.show_save_preset;
-                    }
                 });
 
                 // ═══ ZONE 2 (CENTER): Segmented Studio Mode Pill Capsule ═══
@@ -704,7 +739,7 @@ fn main() -> eframe::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1120.0, 700.0])
-        .with_title("Retusz 1.1 — Studio Portretowe (Native Rust · Hybryda CPU+GPU)");
+        .with_title("Retusz 1.2 — Studio Ciemniowe FOSS (Native Rust · Hybryda CPU+GPU)");
     if args.screenshot.is_none() {
         if settings.window_mode == "fullscreen" {
             vp = vp.with_fullscreen(true);
@@ -716,13 +751,19 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let screenshot_out = args.screenshot;
     let init_tool = args.tool;
+    let init_preset = args.preset;
     eframe::run_native(
-        "Retusz 1.1",
+        "Retusz 1.2",
         options,
         Box::new(move |cc| {
             apply_studio_visuals(&cc.egui_ctx);
             let mut app = RetuszStudioApp::new(args.path, args.reference);
             app.screenshot_out = screenshot_out;
+            if let Some(ref pn) = init_preset {
+                if let Some(pr) = app.presets.iter().find(|p| p.name == *pn).cloned() {
+                    app.apply_preset(pr);
+                }
+            }
             if let Some(ref t) = init_tool {
                 match t.as_str() {
                     "object" => {
@@ -749,6 +790,21 @@ fn main() -> eframe::Result<()> {
                         app.active_tool = LocalTool::MaskAi;
                         app.show_mask_overlay = true;
                     }
+                    "masks" => {
+                        app.mode = AppMode::Edycja;
+                        app.add_local_mask_radial();
+                        app.add_local_mask_linear();
+                        app.selected_mask_idx = Some(0);
+                        app.show_local_mask_overlay = true;
+                    }
+                    "curve" => {
+                        app.mode = AppMode::Edycja;
+                        app.open_sections.remove("Podstawowe");
+                        app.open_sections.insert("Krzywa tonalna".into());
+                        app.open_sections.insert("Optyka".into());
+                        app.params.curve.rgb = retusz_core::curve::curve_preset_points("matowy");
+                        app.dirty = true;
+                    }
                     _ => {}
                 }
             }
@@ -763,7 +819,7 @@ mod tests {
 
     #[test]
     fn test_studio_app_library_snapshots_history_clean_and_cli_16bit_export() {
-        let dir = std::env::temp_dir().join(format!("retusz_app_v11_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retusz_app_v12_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -779,13 +835,16 @@ mod tests {
 
         let mut app = RetuszStudioApp::new(None, None);
         assert_eq!(app.mode, AppMode::Biblioteka);
+        assert!(app.presets.len() >= 17);
+        assert!(app.presets.iter().any(|p| p.name == "Ciepły złoty"));
+        assert!(app.presets.iter().any(|p| p.name == "Filmowy miękki"));
 
         app.open_path(&dir);
         assert_eq!(app.photos.len(), 1);
         assert!(app.src.is_some());
         assert!(app.proxy.is_some());
 
-        // Test Object Removal AI in app state
+        // Test Object Removal AI + Local Masks + Preset Strength preservation in app state
         app.pending_obj_shapes.push(retusz_core::inpaint::ObjectShape::Rect {
             x0: 0.05,
             y0: 0.05,
@@ -796,6 +855,20 @@ mod tests {
         assert_eq!(app.params.object_removals.len(), 1);
         app.reroll_last_object_removal();
         assert_eq!(app.params.object_removals[0].seed, 2);
+
+        app.add_local_mask_radial();
+        assert_eq!(app.params.local_masks.len(), 1);
+
+        let film = app.presets.iter().find(|p| p.name == "Filmowy miękki").unwrap().clone();
+        app.apply_preset(film);
+        // Preset must NEVER erase per-photo object removals or local masks!
+        assert_eq!(app.params.object_removals.len(), 1);
+        assert_eq!(app.params.local_masks.len(), 1);
+        app.update_preset_amount(0.5, false);
+        assert!((app.preset_amount - 0.5).abs() < 1e-5);
+
+        app.rotate_photo_90(1);
+        assert_eq!(app.params.rotate_90, 1);
 
         app.run_auto_tone();
         app.run_auto_wb();
