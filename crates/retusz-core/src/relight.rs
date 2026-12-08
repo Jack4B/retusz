@@ -247,3 +247,55 @@ pub fn relight_gain(
     }
     gain
 }
+
+/// 2-axis Plastyka 3D (`light_x`, `light_y` in `-1..1`) + 3D background separation (`bg_exposure` in `-1..1`).
+/// When `light_x == 0 && light_y == 0`, falls back to a soft overhead studio key vector `(0.0, -0.45, 0.89)`.
+/// `bg_exposure` smoothly darkens or lifts only the background (`1 - fg_ref`), keeping the subject untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn relight_gain_2axis(
+    depth: &[f32],
+    fg: &[f32],
+    l_star: &[f32],
+    rgb01: Option<&[f32]>,
+    w: usize,
+    h: usize,
+    strength: f32,
+    light_x: f32,
+    light_y: f32,
+    bg_exposure: f32,
+) -> Vec<f32> {
+    let n = w * h;
+    if (strength <= 1e-3 && bg_exposure.abs() <= 1e-3) || n == 0 {
+        return vec![0.0f32; n];
+    }
+    let r_snap = (w.max(h) / 50).max(2);
+    let fg_ref = if let Some(rgb) = rgb01 {
+        guided_refine_rgb(rgb, fg, w, h, r_snap, 1e-3)
+    } else {
+        let l01: Vec<f32> = l_star.iter().map(|&v| v / 100.0).collect();
+        guided_filter(&l01, fg, w, h, r_snap, 1e-3)
+    };
+
+    let mut gain = if strength > 1e-3 {
+        let mag = light_x.hypot(light_y);
+        let angle_deg = if mag > 1e-3 {
+            (-light_y).atan2(light_x).to_degrees().rem_euclid(360.0)
+        } else {
+            120.0
+        };
+        relight_gain(depth, &fg_ref, l_star, rgb01, w, h, strength, angle_deg)
+    } else {
+        vec![0.0f32; n]
+    };
+
+    if bg_exposure.abs() > 1e-3 {
+        let bg_scale = 2.0_f32.powf(bg_exposure.clamp(-1.0, 1.0) * 0.85) - 1.0;
+        for i in 0..n {
+            let bg_w = (1.0 - fg_ref[i]).clamp(0.0, 1.0);
+            let smooth_bg = bg_w * bg_w * (3.0 - 2.0 * bg_w);
+            gain[i] = (gain[i] + bg_scale * smooth_bg).clamp(-0.65, 0.75);
+        }
+    }
+    gain
+}
+

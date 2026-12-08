@@ -242,3 +242,193 @@ pub fn dodge_burn_v2(
         });
     out
 }
+
+/// True 16-bit Dodge & Burn v2 (`u16` 0..65535): zero 8-bit quantization on TIFF16/PNG16 export.
+pub fn dodge_burn_v2_u16(
+    rgb16: &[u16],
+    w: usize,
+    h: usize,
+    skin: &[f32],
+    faces: &[FaceBox],
+    strength: f32,
+) -> Vec<u16> {
+    if strength <= 1e-3 || faces.is_empty() || w == 0 || h == 0 || rgb16.len() != w * h * 3 {
+        return rgb16.to_vec();
+    }
+    let n = w * h;
+    let inv65535 = 1.0 / 65535.0f32;
+    let mut l_star = vec![0.0f32; n];
+    for i in 0..n {
+        let rgb = [
+            rgb16[i * 3] as f32 * inv65535,
+            rgb16[i * 3 + 1] as f32 * inv65535,
+            rgb16[i * 3 + 2] as f32 * inv65535,
+        ];
+        l_star[i] = rgb01_to_lab(rgb)[0];
+    }
+
+    let fw = faces.iter().map(|f| f[2]).fold(80.0f32, f32::max);
+    let r_fine = (fw / 85.0).round().max(1.0) as usize;
+    let r_base = (fw / 13.0).round().max(3.0) as usize;
+    let eps = 48.0f32;
+
+    let l_smooth = box_filter(&l_star, w, h, r_fine);
+    let base1 = weighted_guided(&l_smooth, skin, w, h, r_base, eps);
+    let mut w2 = vec![0.0f32; n];
+    for i in 0..n {
+        let r = (l_smooth[i] - base1[i]) / 7.5;
+        let tukey = if r.abs() < 1.0 { (1.0 - r * r).powi(2) } else { 0.03 };
+        w2[i] = skin[i] * tukey;
+    }
+    let base2 = weighted_guided(&l_smooth, &w2, w, h, r_base, eps);
+
+    let mut out = vec![0u16; rgb16.len()];
+    out.par_chunks_mut(3)
+        .zip(rgb16.par_chunks(3))
+        .enumerate()
+        .for_each(|(i, (dst, src))| {
+            let sk = w2[i];
+            if sk <= 1e-3 {
+                dst.copy_from_slice(src);
+                return;
+            }
+            let l0 = l_star[i];
+            let blotch = base2[i] - l_smooth[i];
+            let dl = 10.0 * (0.72 * strength * sk * blotch / 10.0).tanh();
+            let g = (3.0 * dl / l0.max(25.0)).clamp(-0.38, 0.38);
+            for c in 0..3 {
+                let s = src[c] as f32 * inv65535;
+                let lin = crate::color::srgb_to_lin_scalar(s) * (1.0 + g);
+                let sr = crate::color::lin_to_srgb_scalar(lin.clamp(0.0, 1.0));
+                dst[c] = (sr * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            }
+        });
+    out
+}
+
+fn dist_pt_seg_dnb(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab2 = abx * abx + aby * aby;
+    if ab2 <= 1e-6 {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / ab2).clamp(0.0, 1.0);
+    (px - (ax + t * abx)).hypot(py - (ay + t * aby))
+}
+
+/// Apply non-destructive manual `+ Dodaj` (`"add"`) and `- Usuń` (`"sub"`) AI skin mask strokes.
+pub fn apply_mask_strokes(
+    mask: &[f32],
+    w: usize,
+    h: usize,
+    strokes: &[crate::params::MaskStroke],
+    rgb_ref: Option<&[u8]>,
+) -> Vec<f32> {
+    let n = w * h;
+    if strokes.is_empty() || n == 0 || mask.len() != n {
+        return mask.to_vec();
+    }
+    let mut m = mask.to_vec();
+    let guide: Option<Vec<f32>> = rgb_ref
+        .filter(|r| r.len() == n * 3)
+        .map(|r| r.iter().map(|&v| v as f32 / 255.0).collect());
+
+    for st in strokes {
+        if st.points.is_empty() {
+            continue;
+        }
+        let r = (st.size * w as f32).max(1.5);
+        let rad = if st.points.len() == 1 { r * 0.85 } else { r * 0.78 };
+        let pts_px: Vec<[f32; 2]> = st
+            .points
+            .iter()
+            .map(|p| [p[0] * w as f32, p[1] * h as f32])
+            .collect();
+        let mut layer = vec![0.0f32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let mut md = f32::INFINITY;
+                if pts_px.len() == 1 {
+                    md = (x as f32 - pts_px[0][0]).hypot(y as f32 - pts_px[0][1]);
+                } else {
+                    for seg in pts_px.windows(2) {
+                        md = md.min(dist_pt_seg_dnb(
+                            x as f32, y as f32, seg[0][0], seg[0][1], seg[1][0], seg[1][1],
+                        ));
+                    }
+                }
+                if md <= rad {
+                    layer[y * w + x] = 1.0;
+                }
+            }
+        }
+        let soft = st.softness.clamp(0.0, 1.0);
+        let sig = (r * (0.12 + 0.55 * soft)).max(0.6);
+        let mut bl = crate::detail::gaussian_blur_f32(&layer, w, h, sig);
+        if let Some(ref g) = guide {
+            if soft < 0.75 {
+                let gr = ((r * 0.35).round() as usize).max(1);
+                bl = guided_refine_rgb(g, &bl, w, h, gr, 3e-3);
+            }
+        }
+        let is_sub = st.mode == "sub";
+        for i in 0..n {
+            let lv = (bl[i] * 1.25).clamp(0.0, 1.0);
+            if is_sub {
+                m[i] = (m[i] * (1.0 - lv) - 0.12 * lv).clamp(0.0, 1.0);
+            } else {
+                m[i] = (m[i] + lv).clamp(0.0, 1.0);
+            }
+        }
+    }
+    m
+}
+
+/// Rasterise manual Dodge/Burn brush strokes (`Pędzel K`) into a signed map (`-1..+1`).
+pub fn brush_map(strokes: &[crate::params::BrushStroke], w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut out = vec![0.0f32; n];
+    if strokes.is_empty() || n == 0 {
+        return out;
+    }
+    for st in strokes {
+        if st.points.is_empty() {
+            continue;
+        }
+        let r = (st.size * w as f32).max(1.0);
+        let rad = r * 0.6;
+        let pts_px: Vec<[f32; 2]> = st
+            .points
+            .iter()
+            .map(|p| [p[0] * w as f32, p[1] * h as f32])
+            .collect();
+        let mut layer = vec![0.0f32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let mut md = f32::INFINITY;
+                if pts_px.len() == 1 {
+                    md = (x as f32 - pts_px[0][0]).hypot(y as f32 - pts_px[0][1]);
+                } else {
+                    for seg in pts_px.windows(2) {
+                        md = md.min(dist_pt_seg_dnb(
+                            x as f32, y as f32, seg[0][0], seg[0][1], seg[1][0], seg[1][1],
+                        ));
+                    }
+                }
+                if md <= rad {
+                    layer[y * w + x] = 1.0;
+                }
+            }
+        }
+        let soft = st.softness.clamp(0.0, 1.0);
+        let bl = crate::detail::gaussian_blur_f32(&layer, w, h, (r * (0.15 + 0.6 * soft)).max(0.5));
+        let sign = if st.mode == "burn" { -1.0 } else { 1.0 };
+        let k = sign * st.strength.clamp(0.0, 1.0);
+        for i in 0..n {
+            out[i] = (out[i] + k * (bl[i] * 1.4).clamp(0.0, 1.0)).clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+

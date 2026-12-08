@@ -1,17 +1,25 @@
-//! Full studio rendering pipeline: builds a 33^3 3D LUT from photographic tone/colour/WB/reference
-//! parameters, applies Dodge & Burn v2, Plastyka 3D, Clarity, Vignette, and non-destructive crop/straighten.
-//! Works both standalone (no reference image required) and with optional reference colour matching (MKL/Reinhard).
+//! Full studio rendering pipeline (8-bit preview & true 16-bit end-to-end export):
+//! - Builds dual 33^3 tetrahedral 3D LUTs (`lut_bg` + `lut_sk`) using fused single-roundtrip OKLab
+//!   (`exposure`, `contrast`, `brightness`, `dehaze`, `highlights`, `shadows`, `whites`, `blacks`,
+//!   `skin_fill`, `skin_cast`/`skin_hue`, 8-channel `OKLCh HSL`, 3-Way `OKLab Grading`, `vibrance`/`saturation`).
+//! - Applies Dodge & Burn v2, Two-Band Blemish / Under-Eye / Eyes&Teeth, Healing Brush (`Q`),
+//!   3-channel spatial gain (`De-Shine`, `Mixed Light LED`, `Chromophore Even`, `Clarity`, 2-axis `Plastyka 3D`,
+//!   `bg_exposure`, manual `Pędzel K`), dual-LUT mixing with soft-knee highlight protection + vignette,
+//!   strip-based Detail (`denoise`, `texture`, 4-mode `sharpen`, 35 mm `grain`), and non-destructive crop.
 //! Author: Jack4B.
 
 use crate::color::{lab_to_rgb01, lin_to_srgb, rgb01_to_lab, srgb_to_lin, Lut3D};
-use crate::dnb::{dodge_burn_v2, skin_mask, FaceBox};
+use crate::detail::{apply_detail_u16, apply_detail_u8};
+use crate::dnb::{apply_mask_strokes, brush_map, dodge_burn_v2, dodge_burn_v2_u16, skin_mask, FaceBox};
 use crate::geometry::clamp_crop;
 use crate::params::Params;
-use crate::relight::{relight_gain, subject_mask};
-use crate::tone::{
-    apply_color_oklab, apply_exposure_lin, apply_skin_fill_oklch, apply_skin_oklch, apply_tone_lin, clarity_gain,
+use crate::relight::{relight_gain_2axis, subject_mask};
+use crate::skin_physics::{
+    apply_heal_strokes_u16, apply_heal_strokes_u8, apply_portrait_details_u16,
+    apply_portrait_details_u8, chromophore_even_gain, deshine_gain, mixed_light_gain, Landmarks5,
 };
-use crate::wb::apply_bradford01;
+use crate::tone::{apply_exposure_lin, apply_oklab_chain, clarity_gain};
+use crate::wb::{apply_bradford01_mat, bradford_matrix};
 use rayon::prelude::*;
 
 /// Reference colour statistics (mean & std of CIELAB L*, a*, b*) for optional reference matching.
@@ -53,20 +61,25 @@ impl ReferenceStats {
     }
 }
 
-/// Build the 33^3 3D LUT encoding white balance (Bradford CAT), optional reference match,
-/// exposure EV, OKLab contrast/highlights/shadows/whites/blacks, OKLCh skin cast/hue, and OKLab vibrance/saturation.
-pub fn build_studio_lut(
+fn bake_single_lut(
     params: &Params,
     src_stats: Option<ReferenceStats>,
     ref_stats: Option<ReferenceStats>,
+    is_skin: bool,
 ) -> Lut3D {
     let mut lut = Lut3D::identity(33);
     let has_ref = src_stats.is_some() && ref_stats.is_some() && params.strength > 1e-4;
+    let ref_weight = if is_skin {
+        (params.strength * params.skin).clamp(0.0, 1.0)
+    } else {
+        params.strength.clamp(0.0, 1.0)
+    };
+    let wb_mat = (params.temp.abs() > 1e-6 || params.tint.abs() > 1e-6)
+        .then(|| bradford_matrix(params.temp, params.tint));
 
     lut.data.par_iter_mut().for_each(|rgb| {
         let s0 = *rgb;
-        // 1. Optional reference colour matching (bonus collapsible section)
-        let mut s = if has_ref {
+        let mut s = if has_ref && ref_weight > 1e-4 {
             let ss = src_stats.unwrap();
             let rs = ref_stats.unwrap();
             let lab = rgb01_to_lab(s0);
@@ -76,39 +89,21 @@ pub fn build_studio_lut(
                 matched[c] = (lab[c] - ss.mean[c]) * gain + rs.mean[c];
             }
             let m_rgb = lab_to_rgb01(matched);
-            let k = params.strength.clamp(0.0, 1.0);
             [
-                s0[0] + k * (m_rgb[0] - s0[0]),
-                s0[1] + k * (m_rgb[1] - s0[1]),
-                s0[2] + k * (m_rgb[2] - s0[2]),
+                s0[0] + ref_weight * (m_rgb[0] - s0[0]),
+                s0[1] + ref_weight * (m_rgb[1] - s0[1]),
+                s0[2] + ref_weight * (m_rgb[2] - s0[2]),
             ]
         } else {
             s0
         };
 
-        // 2. CIE/ICC Bradford Chromatic Adaptation white balance
-        s = apply_bradford01(s, params.temp, params.tint);
-
-        // 3. Linear-light Exposure (EV) + OKLab tone curve + OKLCh skin locus + OKLab vibrance/saturation
+        if let Some(ref m) = wb_mat {
+            s = apply_bradford01_mat(s, m);
+        }
         let mut lin = srgb_to_lin(s);
         lin = apply_exposure_lin(lin, params.exposure);
-        lin = apply_tone_lin(
-            lin,
-            params.contrast,
-            params.highlights,
-            params.shadows,
-            params.whites,
-            params.blacks,
-        );
-        if params.skin_fill.abs() > 1e-5 {
-            lin = apply_skin_fill_oklch(lin, params.skin_fill);
-        }
-        if params.skin_cast.abs() > 1e-5 || params.skin_hue.abs() > 1e-5 {
-            lin = apply_skin_oklch(lin, params.skin_cast, params.skin_hue);
-        }
-        let vib = params.vibrance + 0.25 * params.wide;
-        let sat = params.saturation + 0.12 * params.wide;
-        lin = apply_color_oklab(lin, sat, vib);
+        lin = apply_oklab_chain(lin, params, is_skin);
         *rgb = lin_to_srgb(lin);
     });
 
@@ -118,7 +113,152 @@ pub fn build_studio_lut(
     lut
 }
 
-/// Render a photo (`w * h * 3` RGB8) through the full studio pipeline.
+/// Build dual 33^3 3D LUTs `(lut_bg, lut_sk)` mixed via the guided skin mask.
+pub fn build_studio_luts(
+    params: &Params,
+    src_stats: Option<ReferenceStats>,
+    ref_stats: Option<ReferenceStats>,
+) -> (Lut3D, Lut3D) {
+    let lut_bg = bake_single_lut(params, src_stats, ref_stats, false);
+    let lut_sk = bake_single_lut(params, src_stats, ref_stats, true);
+    (lut_bg, lut_sk)
+}
+
+/// Build the primary background 33^3 3D LUT (backwards-compatible helper).
+pub fn build_studio_lut(
+    params: &Params,
+    src_stats: Option<ReferenceStats>,
+    ref_stats: Option<ReferenceStats>,
+) -> Lut3D {
+    bake_single_lut(params, src_stats, ref_stats, false)
+}
+
+#[inline]
+fn soft_knee_gain(val: f32, g: f32) -> f32 {
+    let v_lin = val * g;
+    if g <= 1.0 || v_lin <= 0.72 {
+        v_lin.clamp(0.0, 1.0)
+    } else {
+        let k = val.max(0.72);
+        let d = v_lin - k;
+        let hr = (1.0 - k).max(0.0);
+        (k + (d * hr) / (d + hr + 1e-6)).clamp(0.0, 1.0)
+    }
+}
+
+fn has_spatial_gain(params: &Params, has_depth: bool) -> bool {
+    params.clarity.abs() > 1e-3
+        || (has_depth && (params.plastic > 1e-3 || params.bg_exposure.abs() > 1e-3))
+        || !params.strokes.is_empty()
+        || params.deshine > 1e-4
+        || params.mixed_light > 1e-4
+        || params.skin_even > 1e-4
+}
+
+/// Compute the combined 3-channel spatial gain map (`w * h * 3`) on an 8-bit analysis frame:
+/// `Clarity` + 2-axis `Plastyka 3D` + `bg_exposure` + `Pędzel K` + `De-Shine` + `Mixed Light LED` + `Chromophore Even`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_spatial_gain_rgb(
+    base_rgb8: &[u8],
+    w: usize,
+    h: usize,
+    skin: &[f32],
+    params: &Params,
+    faces: &[FaceBox],
+    lms: Option<&[Landmarks5]>,
+    depth: Option<&[f32]>,
+) -> Vec<f32> {
+    let n = w * h;
+    if !has_spatial_gain(params, depth.map(|d| d.len() == n).unwrap_or(false)) {
+        return vec![0.0f32; n * 3];
+    }
+    let mut g_luma = clarity_gain(base_rgb8, w, h, Some(skin), params.clarity);
+
+    if params.plastic > 1e-3 || params.bg_exposure.abs() > 1e-3 {
+        if let Some(d_map) = depth {
+            if d_map.len() == n {
+                let faces_norm: Vec<FaceBox> = faces
+                    .iter()
+                    .map(|f| [f[0] / w as f32, f[1] / h as f32, f[2] / w as f32, f[3] / h as f32])
+                    .collect();
+                let fg = subject_mask(d_map, skin, &faces_norm, base_rgb8, w, h);
+                let mut l_star = vec![0.0f32; n];
+                let mut rgb01 = vec![0.0f32; n * 3];
+                for i in 0..n {
+                    let c = [
+                        base_rgb8[i * 3] as f32 / 255.0,
+                        base_rgb8[i * 3 + 1] as f32 / 255.0,
+                        base_rgb8[i * 3 + 2] as f32 / 255.0,
+                    ];
+                    rgb01[i * 3] = c[0];
+                    rgb01[i * 3 + 1] = c[1];
+                    rgb01[i * 3 + 2] = c[2];
+                    l_star[i] = rgb01_to_lab(c)[0];
+                }
+                let (lx, ly) = if params.light_x.abs() > 1e-3 || params.light_y.abs() > 1e-3 {
+                    (params.light_x, params.light_y)
+                } else if let Some(ang) = params.light_angle {
+                    let r = ang.to_radians();
+                    (r.cos(), -r.sin())
+                } else {
+                    (0.0, 0.0)
+                };
+                let p_gain = relight_gain_2axis(
+                    d_map,
+                    &fg,
+                    &l_star,
+                    Some(&rgb01),
+                    w,
+                    h,
+                    params.plastic,
+                    lx,
+                    ly,
+                    params.bg_exposure,
+                );
+                for i in 0..n {
+                    g_luma[i] += p_gain[i];
+                }
+            }
+        }
+    }
+
+    if !params.strokes.is_empty() {
+        let bmap = brush_map(&params.strokes, w, h);
+        for i in 0..n {
+            g_luma[i] += 0.35 * bmap[i];
+        }
+    }
+
+    let mut gain_rgb = vec![0.0f32; n * 3];
+    for i in 0..n {
+        let gl = g_luma[i];
+        gain_rgb[i * 3] = gl;
+        gain_rgb[i * 3 + 1] = gl;
+        gain_rgb[i * 3 + 2] = gl;
+    }
+
+    if params.deshine > 1e-4 {
+        let dg = deshine_gain(base_rgb8, w, h, skin, params.deshine);
+        for i in 0..n * 3 {
+            gain_rgb[i] += dg[i];
+        }
+    }
+    if params.mixed_light > 1e-4 {
+        let mg = mixed_light_gain(base_rgb8, w, h, skin, faces, lms, params.mixed_light);
+        for i in 0..n * 3 {
+            gain_rgb[i] += mg[i];
+        }
+    }
+    if params.skin_even > 1e-4 {
+        let eg = chromophore_even_gain(base_rgb8, w, h, skin, faces, params.skin_even);
+        for i in 0..n * 3 {
+            gain_rgb[i] += eg[i];
+        }
+    }
+    gain_rgb
+}
+
+/// Render a photo (`w * h * 3` RGB8) through the full Retusz 1.0 studio pipeline.
 pub fn render_photo_cpu(
     rgb8: &[u8],
     w: usize,
@@ -128,59 +268,68 @@ pub fn render_photo_cpu(
     depth: Option<&[f32]>,
     ref_stats: Option<ReferenceStats>,
 ) -> (Vec<u8>, usize, usize) {
+    render_photo_cpu_ex(rgb8, w, h, params, faces, None, depth, ref_stats)
+}
+
+/// Extended 8-bit render accepting optional 5-point facial landmarks (`lms`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_photo_cpu_ex(
+    rgb8: &[u8],
+    w: usize,
+    h: usize,
+    params: &Params,
+    faces: &[FaceBox],
+    lms: Option<&[Landmarks5]>,
+    depth: Option<&[f32]>,
+    ref_stats: Option<ReferenceStats>,
+) -> (Vec<u8>, usize, usize) {
     if w == 0 || h == 0 || rgb8.len() != w * h * 3 {
         return (rgb8.to_vec(), w, h);
     }
     let n = w * h;
-    let skin = if !faces.is_empty() {
+    let mut skin = if !faces.is_empty() {
         skin_mask(rgb8, w, h, faces)
     } else {
         vec![0.0f32; n]
     };
+    if !params.mask_strokes.is_empty() {
+        skin = apply_mask_strokes(&skin, w, h, &params.mask_strokes, Some(rgb8));
+    }
 
-    // 1. Dodge & Burn v2 on skin before 3D LUT
-    let base_rgb = if params.db > 1e-3 && !faces.is_empty() {
+    // 1. Dodge & Burn v2 + Portrait Details (blemish/under_eye/eyes_teeth) + Healing Brush (Q)
+    let mut base_rgb = if params.db > 1e-3 && !faces.is_empty() {
         dodge_burn_v2(rgb8, w, h, &skin, faces, params.db)
     } else {
         rgb8.to_vec()
     };
-
-    // 2. Plastyka 3D + Clarity spatial luminance gain map
-    let mut gain = clarity_gain(&base_rgb, w, h, Some(&skin), params.clarity);
-    if params.plastic > 1e-3 {
-        if let Some(d_map) = depth {
-            if d_map.len() == n {
-                let faces_norm: Vec<FaceBox> = faces
-                    .iter()
-                    .map(|f| [f[0] / w as f32, f[1] / h as f32, f[2] / w as f32, f[3] / h as f32])
-                    .collect();
-                let fg = subject_mask(d_map, &skin, &faces_norm, &base_rgb, w, h);
-                let mut l_star = vec![0.0f32; n];
-                let mut rgb01 = vec![0.0f32; n * 3];
-                for i in 0..n {
-                    let c = [
-                        base_rgb[i * 3] as f32 / 255.0,
-                        base_rgb[i * 3 + 1] as f32 / 255.0,
-                        base_rgb[i * 3 + 2] as f32 / 255.0,
-                    ];
-                    rgb01[i * 3] = c[0];
-                    rgb01[i * 3 + 1] = c[1];
-                    rgb01[i * 3 + 2] = c[2];
-                    l_star[i] = rgb01_to_lab(c)[0];
-                }
-                let angle = params.light_angle.unwrap_or(120.0);
-                let p_gain = relight_gain(d_map, &fg, &l_star, Some(&rgb01), w, h, params.plastic, angle);
-                for i in 0..n {
-                    gain[i] += p_gain[i];
-                }
-            }
-        }
+    if !faces.is_empty()
+        && (params.blemish > 1e-4 || params.under_eye > 1e-4 || params.eyes_teeth > 1e-4)
+    {
+        base_rgb = apply_portrait_details_u8(
+            &base_rgb,
+            w,
+            h,
+            &skin,
+            faces,
+            lms,
+            params.blemish,
+            params.eyes_teeth,
+            params.under_eye,
+        );
+    }
+    if !params.heal_strokes.is_empty() {
+        base_rgb = apply_heal_strokes_u8(&base_rgb, w, h, &params.heal_strokes);
     }
 
-    // 3. Build & apply 33^3 tetrahedral LUT + spatial gain + vignette in parallel
+    // 2. 3-channel spatial gain map (only allocated when spatial gain tools are active)
+    let has_sg = has_spatial_gain(params, depth.map(|d| d.len() == n).unwrap_or(false));
+    let gain_rgb = has_sg.then(|| compute_spatial_gain_rgb(&base_rgb, w, h, &skin, params, faces, lms, depth));
+
+    // 3. Dual 33^3 tetrahedral LUTs (`lut_bg` + `lut_sk`) + 3-channel gain + soft-knee + vignette
     let src_stats = ref_stats.map(|_| ReferenceStats::from_rgb8(&base_rgb));
-    let lut = build_studio_lut(params, src_stats, ref_stats);
+    let (lut_bg, lut_sk) = build_studio_luts(params, src_stats, ref_stats);
     let vig = params.vignette;
+    let has_skin = !faces.is_empty() || !params.mask_strokes.is_empty();
 
     let mut out = vec![0u8; n * 3];
     out.par_chunks_mut(w * 3)
@@ -188,31 +337,49 @@ pub fn render_photo_cpu(
         .enumerate()
         .for_each(|(y, (dst_row, src_row))| {
             let ny = (y as f32 / h.max(1) as f32) - 0.5;
+            let gain_ref = gain_rgb.as_deref();
             for x in 0..w {
-                let nx = (x as f32 / w.max(1) as f32) - 0.5;
                 let idx = y * w + x;
                 let s = [
                     src_row[x * 3] as f32 / 255.0,
                     src_row[x * 3 + 1] as f32 / 255.0,
                     src_row[x * 3 + 2] as f32 / 255.0,
                 ];
-                let mut c = lut.sample_tetra(s);
-                let mut g = 1.0 + gain[idx];
-                if vig.abs() > 1e-4 {
+                let mut c = if !has_skin {
+                    lut_bg.sample_tetra(s)
+                } else {
+                    let sk = skin[idx].clamp(0.0, 1.0);
+                    if sk <= 1e-4 {
+                        lut_bg.sample_tetra(s)
+                    } else if sk >= 1.0 - 1e-4 {
+                        lut_sk.sample_tetra(s)
+                    } else {
+                        let cb = lut_bg.sample_tetra(s);
+                        let cs = lut_sk.sample_tetra(s);
+                        [
+                            cb[0] + sk * (cs[0] - cb[0]),
+                            cb[1] + sk * (cs[1] - cb[1]),
+                            cb[2] + sk * (cs[2] - cb[2]),
+                        ]
+                    }
+                };
+                let vig_mul = if vig.abs() > 1e-4 {
+                    let nx = (x as f32 / w.max(1) as f32) - 0.5;
                     let r2 = 2.2 * (nx * nx + ny * ny);
-                    g *= (1.0 + 0.55 * vig * r2 * r2).clamp(0.25, 1.75);
-                }
-                if (g - 1.0).abs() > 1e-4 {
-                    for ch in &mut c {
-                        let v_lin = *ch * g;
-                        if g <= 1.0 || v_lin <= 0.72 {
-                            *ch = v_lin.clamp(0.0, 1.0);
-                        } else {
-                            let k = ch.max(0.72);
-                            let d = v_lin - k;
-                            let hr = (1.0 - k).max(0.0);
-                            *ch = (k + (d * hr) / (d + hr + 1e-6)).clamp(0.0, 1.0);
+                    (1.0 + 0.55 * vig * r2 * r2).clamp(0.25, 1.75)
+                } else {
+                    1.0
+                };
+                if let Some(gr) = gain_ref {
+                    for ch in 0..3 {
+                        let g = (1.0 + gr[idx * 3 + ch]) * vig_mul;
+                        if (g - 1.0).abs() > 1e-4 {
+                            c[ch] = soft_knee_gain(c[ch], g);
                         }
+                    }
+                } else if (vig_mul - 1.0).abs() > 1e-4 {
+                    for ch in 0..3 {
+                        c[ch] = soft_knee_gain(c[ch], vig_mul);
                     }
                 }
                 dst_row[x * 3] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -221,7 +388,26 @@ pub fn render_photo_cpu(
             }
         });
 
-    // 4. Optional non-destructive crop
+    // 4. Strip-based Studio Detail (denoise, texture, 4-mode sharpen, 35 mm grain)
+    if params.denoise > 1e-4
+        || params.texture.abs() > 1e-4
+        || params.sharpen_amount > 1e-4
+        || params.grain > 1e-4
+    {
+        out = apply_detail_u8(
+            &out,
+            w,
+            h,
+            Some(&skin),
+            params.sharpen_amount,
+            &params.sharpen_mode,
+            params.texture,
+            params.denoise,
+            params.grain,
+        );
+    }
+
+    // 5. Optional non-destructive crop
     if let Some(raw_c) = params.crop {
         let c = clamp_crop(raw_c, w as f32, h as f32, params.angle, None);
         let x0 = ((c[0] * w as f32).round() as usize).min(w - 1);
@@ -241,4 +427,191 @@ pub fn render_photo_cpu(
         }
     }
     (out, w, h)
+}
+
+/// True 16-bit end-to-end studio rendering pipeline (`u16` 0..65535 -> `u16` 0..65535).
+/// Zero intermediate 8-bit quantization across D&B, portrait details, heal brush, dual tetrahedral LUTs,
+/// 3-channel spatial gain, vignette, and strip-based Detail pass (for genuine 16-bit TIFF/PNG export).
+#[allow(clippy::too_many_arguments)]
+pub fn render_photo_u16(
+    rgb16: &[u16],
+    w: usize,
+    h: usize,
+    params: &Params,
+    faces: &[FaceBox],
+    lms: Option<&[Landmarks5]>,
+    depth: Option<&[f32]>,
+    ref_stats: Option<ReferenceStats>,
+) -> (Vec<u16>, usize, usize) {
+    if w == 0 || h == 0 || rgb16.len() != w * h * 3 {
+        return (rgb16.to_vec(), w, h);
+    }
+    let n = w * h;
+    let inv65535 = 1.0 / 65535.0f32;
+    let has_skin = !faces.is_empty() || !params.mask_strokes.is_empty();
+    let has_sg = has_spatial_gain(params, depth.map(|d| d.len() == n).unwrap_or(false));
+
+    let skin = if has_skin {
+        let rgb8_proxy: Vec<u8> = rgb16.iter().map(|&v| (v >> 8) as u8).collect();
+        let mut s = if !faces.is_empty() {
+            skin_mask(&rgb8_proxy, w, h, faces)
+        } else {
+            vec![0.0f32; n]
+        };
+        if !params.mask_strokes.is_empty() {
+            s = apply_mask_strokes(&s, w, h, &params.mask_strokes, Some(&rgb8_proxy));
+        }
+        s
+    } else {
+        Vec::new()
+    };
+
+    // 1. Native 16-bit D&B v2 + Portrait Details + Healing Brush
+    let mut base16 = if params.db > 1e-3 && !faces.is_empty() {
+        dodge_burn_v2_u16(rgb16, w, h, &skin, faces, params.db)
+    } else {
+        rgb16.to_vec()
+    };
+    if !faces.is_empty()
+        && (params.blemish > 1e-4 || params.under_eye > 1e-4 || params.eyes_teeth > 1e-4)
+    {
+        base16 = apply_portrait_details_u16(
+            &base16,
+            w,
+            h,
+            &skin,
+            faces,
+            lms,
+            params.blemish,
+            params.eyes_teeth,
+            params.under_eye,
+        );
+    }
+    if !params.heal_strokes.is_empty() {
+        base16 = apply_heal_strokes_u16(&base16, w, h, &params.heal_strokes);
+    }
+
+    // 2. 3-channel spatial gain computed only when active
+    let base8_proxy: Option<Vec<u8>> = (has_sg || ref_stats.is_some())
+        .then(|| base16.iter().map(|&v| (v >> 8) as u8).collect());
+    let gain_rgb = if has_sg {
+        let sk_slice: Vec<f32> = if skin.is_empty() { vec![0.0f32; n] } else { skin.clone() };
+        Some(compute_spatial_gain_rgb(
+            base8_proxy.as_deref().unwrap(),
+            w,
+            h,
+            &sk_slice,
+            params,
+            faces,
+            lms,
+            depth,
+        ))
+    } else {
+        None
+    };
+
+    // 3. Dual 33^3 tetrahedral LUTs evaluated with continuous 16-bit f32 coordinates!
+    let src_stats = ref_stats.map(|_| ReferenceStats::from_rgb8(base8_proxy.as_deref().unwrap()));
+    let (lut_bg, lut_sk) = build_studio_luts(params, src_stats, ref_stats);
+    let vig = params.vignette;
+
+    let mut out16 = vec![0u16; n * 3];
+    out16
+        .par_chunks_mut(w * 3)
+        .zip(base16.par_chunks(w * 3))
+        .enumerate()
+        .for_each(|(y, (dst_row, src_row))| {
+            let ny = (y as f32 / h.max(1) as f32) - 0.5;
+            let gain_ref = gain_rgb.as_deref();
+            for x in 0..w {
+                let idx = y * w + x;
+                let s = [
+                    src_row[x * 3] as f32 * inv65535,
+                    src_row[x * 3 + 1] as f32 * inv65535,
+                    src_row[x * 3 + 2] as f32 * inv65535,
+                ];
+                let mut c = if !has_skin {
+                    lut_bg.sample_tetra(s)
+                } else {
+                    let sk = skin[idx].clamp(0.0, 1.0);
+                    if sk <= 1e-4 {
+                        lut_bg.sample_tetra(s)
+                    } else if sk >= 1.0 - 1e-4 {
+                        lut_sk.sample_tetra(s)
+                    } else {
+                        let cb = lut_bg.sample_tetra(s);
+                        let cs = lut_sk.sample_tetra(s);
+                        [
+                            cb[0] + sk * (cs[0] - cb[0]),
+                            cb[1] + sk * (cs[1] - cb[1]),
+                            cb[2] + sk * (cs[2] - cb[2]),
+                        ]
+                    }
+                };
+                let vig_mul = if vig.abs() > 1e-4 {
+                    let nx = (x as f32 / w.max(1) as f32) - 0.5;
+                    let r2 = 2.2 * (nx * nx + ny * ny);
+                    (1.0 + 0.55 * vig * r2 * r2).clamp(0.25, 1.75)
+                } else {
+                    1.0
+                };
+                if let Some(gr) = gain_ref {
+                    for ch in 0..3 {
+                        let g = (1.0 + gr[idx * 3 + ch]) * vig_mul;
+                        if (g - 1.0).abs() > 1e-4 {
+                            c[ch] = soft_knee_gain(c[ch], g);
+                        }
+                    }
+                } else if (vig_mul - 1.0).abs() > 1e-4 {
+                    for ch in 0..3 {
+                        c[ch] = soft_knee_gain(c[ch], vig_mul);
+                    }
+                }
+                dst_row[x * 3] = (c[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                dst_row[x * 3 + 1] = (c[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                dst_row[x * 3 + 2] = (c[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            }
+        });
+
+    // 4. Native 16-bit strip-based Detail pass
+    if params.denoise > 1e-4
+        || params.texture.abs() > 1e-4
+        || params.sharpen_amount > 1e-4
+        || params.grain > 1e-4
+    {
+        let sk_opt = if skin.is_empty() { None } else { Some(skin.as_slice()) };
+        out16 = apply_detail_u16(
+            &out16,
+            w,
+            h,
+            sk_opt,
+            params.sharpen_amount,
+            &params.sharpen_mode,
+            params.texture,
+            params.denoise,
+            params.grain,
+        );
+    }
+
+    // 5. Optional non-destructive crop
+    if let Some(raw_c) = params.crop {
+        let c = clamp_crop(raw_c, w as f32, h as f32, params.angle, None);
+        let x0 = ((c[0] * w as f32).round() as usize).min(w - 1);
+        let y0 = ((c[1] * h as f32).round() as usize).min(h - 1);
+        let x1 = ((c[2] * w as f32).round() as usize).clamp(x0 + 1, w);
+        let y1 = ((c[3] * h as f32).round() as usize).clamp(y0 + 1, h);
+        if x0 > 0 || y0 > 0 || x1 < w || y1 < h {
+            let cw = x1 - x0;
+            let ch = y1 - y0;
+            let mut cropped = vec![0u16; cw * ch * 3];
+            for yy in 0..ch {
+                let src_off = ((y0 + yy) * w + x0) * 3;
+                let dst_off = yy * cw * 3;
+                cropped[dst_off..dst_off + cw * 3]
+                    .copy_from_slice(&out16[src_off..src_off + cw * 3]);
+            }
+            return (cropped, cw, ch);
+        }
+    }
+    (out16, w, h)
 }

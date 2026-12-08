@@ -1,7 +1,7 @@
 name: build-windows
 on:
   push:
-    tags: ["v*"]
+    tags: ["v0.*"]
   workflow_dispatch:
 permissions:
   contents: write

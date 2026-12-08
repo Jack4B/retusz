@@ -10,3 +10,4 @@ retusz-core = { path = "../retusz-core" }
 wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
+rayon.workspace = true

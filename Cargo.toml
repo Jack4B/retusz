@@ -3,14 +3,21 @@ resolver = "2"
 members = [
     "crates/retusz-core",
     "crates/retusz-gpu",
+    "crates/retusz-io",
+    "crates/retusz-ai",
     "crates/retusz-app",
 ]
 
 [workspace.package]
-version = "0.9.4"
+version = "1.0.0"
 edition = "2021"
 authors = ["Jack4B <Jack4B@users.noreply.github.com>"]
 license = "MIT"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+opt-level = 3
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -24,3 +31,4 @@ eframe = { version = "0.30", default-features = false, features = ["wgpu", "defa
 egui = "0.30"
 rfd = "0.15"
 clap = { version = "4.5", features = ["derive"] }
+

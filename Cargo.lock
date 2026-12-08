@@ -2496,15 +2496,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "retusz-ai"
+version = "1.0.0"
+dependencies = [
+ "rayon",
+ "retusz-core",
+ "serde",
+]
+
+[[package]]
 name = "retusz-app"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "clap",
  "eframe",
  "egui",
  "image",
+ "rayon",
+ "retusz-ai",
  "retusz-core",
  "retusz-gpu",
+ "retusz-io",
  "rfd",
  "serde",
  "serde_json",
@@ -2513,8 +2525,9 @@ dependencies = [
 
 [[package]]
 name = "retusz-core"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
+ "image",
  "rayon",
  "serde",
  "serde_json",
@@ -2522,12 +2535,23 @@ dependencies = [
 
 [[package]]
 name = "retusz-gpu"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "pollster",
+ "rayon",
  "retusz-core",
  "wgpu",
+]
+
+[[package]]
+name = "retusz-io"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "rayon",
+ "retusz-core",
+ "serde",
 ]
 
 [[package]]

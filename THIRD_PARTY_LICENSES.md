@@ -25,8 +25,8 @@ Kod własny aplikacji **Retusz** (Python + Rust, autor: **Jack4B**) udostępnian
 | LibRaw 0.22 (w pakiecie `rawpy`, bez modyfikacji) | dekodowanie RAW | podwójna licencja LGPL-2.1 / CDDL-1.0 – używana na warunkach **CDDL-1.0**; kod źródłowy: https://github.com/LibRaw/LibRaw |
 | Little CMS, libjpeg (w pakiecie `rawpy`) | biblioteki pomocnicze LibRaw | MIT / IJG |
 | tifffile (Christoph Gohlke) | zapis bezstratny TIFF 8/16-bit (LZW + ICC) | BSD-3-Clause |
-| Rust (`wgpu`, `eframe`/`egui`, `rayon`, `image`, `serde`, `bytemuck`, `pollster`, `clap`, `rfd`) | natywny silnik GPU/CPU i edytor studyjny `retusz-rs` (`Retusz-Studio-GPU.exe`) | MIT / Apache-2.0 |
-| PyInstaller / Inno Setup | budowanie `.exe` oraz instalatora Windows `Retusz-Setup-x64.exe` | GPL-2.0 z wyjątkiem dla bootloadera / Inno Setup License |
+| Rust (`retusz-core`, `retusz-gpu`, `retusz-io`, `retusz-ai`, `retusz-app` · `wgpu`, `eframe`/`egui`, `rayon`, `image`, `serde`, `bytemuck`, `pollster`, `clap`, `rfd`) | natywny silnik 16-bit GPU/CPU i samodzielna aplikacja Windows `Retusz 1.0` (zero Pythona) | MIT / Apache-2.0 |
+| PyInstaller / Inno Setup | budowanie `.exe` (gałąź v0.9.x) oraz instalatora Windows `Retusz-1.0.0-Setup-x64.exe` | GPL-2.0 z wyjątkiem dla bootloadera / Inno Setup License |
 
 ## 3. Publikacje naukowe (zaimplementowane od podstaw, bez kopiowania kodu GPL/NC)
 
@@ -40,6 +40,7 @@ Kod własny aplikacji **Retusz** (Python + Rust, autor: **Jack4B**) udostępnian
 - **Bilateral Guided Upsampling (BGU)**: J. Chen, A. Adams, N. Wadhwa, S. W. Hasinoff, *ACM SIGGRAPH Asia*, 2016 (`google/bgu` – Apache-2.0).
 - **Kalibracja tablicy ColorChecker 24**: Root-Polynomial Color Correction (G. D. Finlayson, M. Mackiewicz, A. Hurlbert, *IEEE TIP*, 2015) oraz CIEDE2000 (G. Sharma, W. Wu, E. N. Dalal, 2005).
 - **Interpolacja tetraedryczna 3D LUT**: K. Sakamoto (1974); J. M. Kasson i in. (1995).
+- **Demozaikowanie gradientowe Bayera (Studio RAW 16-bit)**: H. S. Malvar, L. He, R. Cutler, *IEEE ICASSP*, 2004.
 - **Inpainting niskoczęstotliwościowy + transfer porów**: A. Telea, *JGT*, 2004 (OpenCV, Apache-2.0) połączony z separacją częstotliwości i dopasowaniem tekstury otoczenia.
 - **Klasyczny transfer barw (bez AI)**: E. Reinhard i in. (2001); F. Pitié, A. Kokaram (MKL / IDT, 2005/2007).
 

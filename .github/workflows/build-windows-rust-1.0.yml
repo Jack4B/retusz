@@ -1,0 +1,71 @@
+name: build-windows-rust-1.0
+on:
+  push:
+    branches: ["feature/v1.0-rust-native"]
+    tags: ["v1.*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-native-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full Rust 1.0 workspace tests & quality gate
+        run: |
+          cargo test --workspace --release
+      - name: Build native Rust 1.0 Windows x64 binary
+        run: |
+          cargo build --workspace --release
+      - name: Package native Retusz 1.0 bundle (zero Python!)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\Retusz-Rust-1.0\models | Out-Null
+          Copy-Item target\release\retusz-rs.exe dist\Retusz-Rust-1.0\Retusz.exe
+          Copy-Item LICENSE dist\Retusz-Rust-1.0\
+          Copy-Item THIRD_PARTY_LICENSES.md dist\Retusz-Rust-1.0\
+          Copy-Item retusz\assets\models\*.onnx dist\Retusz-Rust-1.0\models\
+          Get-Item dist\Retusz-Rust-1.0\Retusz.exe | Select-Object Name, Length
+      - name: Smoke test native CLI (16-bit TIFF, JPG, ICC P3, BGU transfer)
+        shell: pwsh
+        run: |
+          .\dist\Retusz-Rust-1.0\Retusz.exe --version
+          New-Item -ItemType Directory -Force -Path smoke_in | Out-Null
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap(160, 120)
+          for ($y = 0; $y -lt 120; $y++) {
+            for ($x = 0; $x -lt 160; $x++) {
+              $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(180, 140, 120))
+            }
+          }
+          $bmp.Save("smoke_in\test.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $bmp.Dispose()
+          .\dist\Retusz-Rust-1.0\Retusz.exe cli smoke_in --preset "Ciepły złoty" --format tiff16 --icc p3 --out smoke_out
+          if (!(Test-Path smoke_out\test_retusz.tif)) { throw "native CLI 16-bit TIFF smoke failed" }
+          .\dist\Retusz-Rust-1.0\Retusz.exe transfer smoke_in\test.png smoke_in\test.png --out smoke_tr
+          if (!(Test-Path smoke_tr\test_grading-ai.jpg)) { throw "native BGU transfer smoke failed" }
+      - name: Build Windows Installer (Inno Setup -> Retusz-1.0.0-Setup-x64.exe)
+        shell: pwsh
+        run: |
+          iscc installer\retusz-rust-1.0.iss
+          if (!(Test-Path dist\Retusz-1.0.0-Setup-x64.exe)) { throw "Inno Setup: brak instalatora Retusz-1.0.0-Setup-x64.exe" }
+          Copy-Item dist\Retusz-1.0.0-Setup-x64.exe Retusz-1.0.0-Setup-x64.exe
+      - name: Zip portable native package
+        shell: pwsh
+        run: Compress-Archive -Path dist\Retusz-Rust-1.0\* -DestinationPath Retusz-1.0.0-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Retusz-1.0.0-Native-Rust-windows-x64
+          path: |
+            Retusz-1.0.0-Setup-x64.exe
+            Retusz-1.0.0-windows-x64.zip
+      - name: Publish GitHub Release (tag v1.* only)
+        if: startsWith(github.ref, 'refs/tags/v1.')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" Retusz-1.0.0-Setup-x64.exe Retusz-1.0.0-windows-x64.zip --latest --title "Retusz ${{ github.ref_name }} (Native Rust + wgpu)" --notes "Pierwsze w 100% natywne wydanie Retusz w języku Rust (wgpu + egui + rayon, zero Pythona, ~18 MB binarka). Zawiera instalator Windows x64 (Retusz-1.0.0-Setup-x64.exe) oraz paczkę portable (Retusz-1.0.0-windows-x64.zip): pełny potok 16-bit end-to-end (TIFF16/PNG16 + ICC sRGB/Display P3/Adobe RGB), Studio RAW ProPhoto/Filmic DRT, Dual-LUT GPU WGSL, 8-kanałowy HSL OKLCh, 3-torowy Color Grading, Plastyka 3D 2-osiowa, D&B v2, De-Shine, Światło mieszane LED, Cienie pod oczami, Ziarno 35 mm, Migawki A/B oraz Transfer gradingu AI (BGU)."
+
