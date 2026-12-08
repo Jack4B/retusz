@@ -1,0 +1,11 @@
+[package]
+name = "retusz-ai"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+retusz-core = { path = "../retusz-core" }
+rayon.workspace = true
+serde.workspace = true

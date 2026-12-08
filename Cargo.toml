@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/retusz-core",
     "crates/retusz-gpu",
+    "crates/retusz-io",
+    "crates/retusz-ai",
     "crates/retusz-app",
 ]
 
